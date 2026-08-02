@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { terminalTitle, workspaceName } from "../src/ui/presentation.js";
+import { parseMouseInput } from "../src/ui/mouse.js";
 import { buildTranscriptLines, transcriptViewport } from "../src/ui/transcript.js";
 
 describe("cockpit presentation", () => {
@@ -53,6 +54,7 @@ describe("cockpit presentation", () => {
     ]);
     expect(latestPage.lines[0]?.kind).toBe("top");
     expect(latestPage.lines.at(-1)?.kind).toBe("bottom");
+    expect(transcriptViewport(cards, 3, 1).start).toBe(latestPage.start - 1);
   });
 
   it("puts the workspace and running state in the terminal title", () => {
@@ -61,5 +63,12 @@ describe("cockpit presentation", () => {
       "kenshi-agent-env ● running — Agent Cockpit",
     );
     expect(terminalTitle("/work/kenshi-agent-env", "completed")).toContain("○ idle");
+  });
+
+  it("recognizes SGR mouse wheel input before it can enter the composer", () => {
+    expect(parseMouseInput("[<64;80;12M")).toEqual({ wheel: "up" });
+    expect(parseMouseInput("\u001B[<65;80;12M")).toEqual({ wheel: "down" });
+    expect(parseMouseInput("[<0;80;12M")).toEqual({ wheel: null });
+    expect(parseMouseInput("ordinary input")).toBeNull();
   });
 });

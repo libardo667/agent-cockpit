@@ -15,8 +15,7 @@ export interface TranscriptViewport {
   total: number;
   offset: number;
   maxOffset: number;
-  page: number;
-  pages: number;
+  bottomStart: number;
 }
 
 export const buildTranscriptLines = (
@@ -54,62 +53,34 @@ export const transcriptViewport = (
   offsetFromBottom: number,
 ): TranscriptViewport => {
   const rows = Math.max(1, height);
-  const pages = paginate(lines, rows);
-  const maxOffset = Math.max(0, pages.length - 1);
+  const bottomStart = bottomAlignedStart(lines, rows);
+  const maxOffset = bottomStart;
   const offset = Math.min(Math.max(0, offsetFromBottom), maxOffset);
-  const selected = pages[Math.max(0, pages.length - 1 - offset)] ?? {
-    lines: [],
-    start: 0,
-    end: 0,
-  };
+  const start = Math.max(0, bottomStart - offset);
+  const end = Math.min(lines.length, start + rows);
   return {
-    lines: selected.lines,
-    start: selected.start,
-    end: selected.end,
+    lines: lines.slice(start, end),
+    start,
+    end,
     total: lines.length,
     offset,
     maxOffset,
-    page: pages.length ? pages.length - offset : 0,
-    pages: pages.length,
+    bottomStart,
   };
 };
 
-const paginate = (
-  lines: TranscriptLine[],
-  height: number,
-): Array<{ lines: TranscriptLine[]; start: number; end: number }> => {
-  const pages: Array<{ lines: TranscriptLine[]; start: number; end: number }> = [];
-  let page: TranscriptLine[] = [];
-  let pageStart = 0;
-  let cursor = 0;
-
-  const pushPage = () => {
-    if (!page.length) return;
-    pages.push({ lines: page, start: pageStart, end: pageStart + page.length });
-    page = [];
-  };
-
-  while (cursor < lines.length) {
-    const messageId = lines[cursor]?.messageId;
-    let end = cursor;
-    while (end < lines.length && lines[end]?.messageId === messageId) end += 1;
-    const card = lines.slice(cursor, end);
-
-    if (card.length <= height) {
-      if (page.length && page.length + card.length > height) pushPage();
-      if (!page.length) pageStart = cursor;
-      page = [...page, ...card];
-    } else {
-      pushPage();
-      for (let chunkStart = cursor; chunkStart < end; chunkStart += height) {
-        const chunk = lines.slice(chunkStart, Math.min(end, chunkStart + height));
-        pages.push({ lines: chunk, start: chunkStart, end: chunkStart + chunk.length });
-      }
+const bottomAlignedStart = (lines: TranscriptLine[], height: number): number => {
+  let start = lines.length;
+  while (start > 0) {
+    const messageId = lines[start - 1]?.messageId;
+    let cardStart = start - 1;
+    while (cardStart > 0 && lines[cardStart - 1]?.messageId === messageId) cardStart -= 1;
+    if (lines.length - cardStart > height) {
+      return start === lines.length ? Math.max(0, lines.length - height) : start;
     }
-    cursor = end;
+    start = cardStart;
   }
-  pushPage();
-  return pages;
+  return 0;
 };
 
 export const wrapText = (value: string, width: number): string[] => {

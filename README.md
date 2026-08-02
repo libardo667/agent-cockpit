@@ -19,7 +19,8 @@ Keys:
 - `Esc` or `Ctrl-C` while working: interrupt the turn
 - `Ctrl-C` while idle: exit
 - `Ctrl-T`: browse and resume recent Codex threads across workspaces
-- `Page Up` / `Page Down`: move through the complete, untruncated transcript
+- `Up` / `Down` or mouse wheel: scroll the complete, untruncated transcript
+- `Page Up` / `Page Down`: jump by a transcript viewport; `Home` / `End`: oldest / latest
 - Approval prompt: `a` once, `s` for the session, `d` decline, `x` cancel
 - Agent question: number to choose an option, or type an answer and press `Enter`
 

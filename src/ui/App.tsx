@@ -19,6 +19,7 @@ import {
 } from "../state/reducer.js";
 import { readWorkspaceSnapshot } from "../workspace/git.js";
 import { terminalTitle, workspaceName } from "./presentation.js";
+import { parseMouseInput } from "./mouse.js";
 import {
   buildTranscriptLines,
   transcriptViewport,
@@ -63,7 +64,7 @@ export const App = ({ provider, cwd }: AppProps) => {
   const [transcriptOffset, setTranscriptOffset] = useState(0);
   const [threadPicker, setThreadPicker] = useState<ThreadPickerState | null>(null);
   const stateRef = useRef(state);
-  const priorTranscriptPages = useRef(0);
+  const priorTranscriptBottomStart = useRef(0);
   stateRef.current = state;
 
   const pending = state.pendingRequests[0] ?? null;
@@ -97,6 +98,13 @@ export const App = ({ provider, cwd }: AppProps) => {
     },
     [stdout],
   );
+
+  useEffect(() => {
+    stdout.write("\u001B[?1000h\u001B[?1006h");
+    return () => {
+      stdout.write("\u001B[?1006l\u001B[?1000l");
+    };
+  }, [stdout]);
 
   useEffect(() => {
     const onEvent = (event: ProviderEvent) => setState((current) => reduceEvent(current, event));
@@ -143,12 +151,12 @@ export const App = ({ provider, cwd }: AppProps) => {
   }, [state.threadId]);
 
   useEffect(() => {
-    const growth = transcript.pages - priorTranscriptPages.current;
+    const growth = transcript.bottomStart - priorTranscriptBottomStart.current;
     if (growth > 0 && transcriptOffset > 0) {
       setTranscriptOffset((offset) => offset + growth);
     }
-    priorTranscriptPages.current = transcript.pages;
-  }, [transcript.pages, transcriptOffset]);
+    priorTranscriptBottomStart.current = transcript.bottomStart;
+  }, [transcript.bottomStart, transcriptOffset]);
 
   const reportError = (error: unknown) =>
     setState((current) => reduceEvent(current, { type: "error", message: errorMessage(error) }));
@@ -228,7 +236,33 @@ export const App = ({ provider, cwd }: AppProps) => {
       );
   };
 
+  const scrollTranscript = (lines: number) => {
+    setTranscriptOffset((offset) => Math.min(transcript.maxOffset, Math.max(0, offset + lines)));
+  };
+
   useInput((typed, key) => {
+    const mouse = parseMouseInput(typed);
+    if (mouse) {
+      if (threadPicker && mouse.wheel && !threadPicker.loading) {
+        const movement = mouse.wheel === "up" ? -1 : 1;
+        setThreadPicker((current) =>
+          current
+            ? {
+                ...current,
+                selected: Math.max(
+                  0,
+                  Math.min(current.threads.length - 1, current.selected + movement),
+                ),
+              }
+            : current,
+        );
+      } else if (mouse.wheel === "up") {
+        scrollTranscript(3);
+      } else if (mouse.wheel === "down") {
+        scrollTranscript(-3);
+      }
+      return;
+    }
     if (threadPicker) {
       if (key.escape || (key.ctrl && typed === "c")) {
         setThreadPicker(null);
@@ -267,11 +301,27 @@ export const App = ({ provider, cwd }: AppProps) => {
     }
 
     if (key.pageUp) {
-      setTranscriptOffset((offset) => Math.min(transcript.maxOffset, offset + 1));
+      scrollTranscript(Math.max(1, conversationRows - 2));
       return;
     }
     if (key.pageDown) {
-      setTranscriptOffset((offset) => Math.max(0, offset - 1));
+      scrollTranscript(-Math.max(1, conversationRows - 2));
+      return;
+    }
+    if (key.upArrow) {
+      scrollTranscript(1);
+      return;
+    }
+    if (key.downArrow) {
+      scrollTranscript(-1);
+      return;
+    }
+    if (key.home) {
+      setTranscriptOffset(transcript.maxOffset);
+      return;
+    }
+    if (key.end) {
+      setTranscriptOffset(0);
       return;
     }
     if (key.escape) {
@@ -362,7 +412,7 @@ export const App = ({ provider, cwd }: AppProps) => {
       <Text dimColor>
         {threadPicker
           ? "↑/↓ select · Enter resume · 1–9 quick select · Esc close"
-          : `${state.activeTurnId ? "Esc/Ctrl-C interrupt" : "Ctrl-C exit"} · Enter ${state.activeTurnId ? "steer" : "send"} · PgUp/PgDn transcript · Ctrl-T threads`}
+          : `${state.activeTurnId ? "Esc/Ctrl-C interrupt" : "Ctrl-C exit"} · Enter ${state.activeTurnId ? "steer" : "send"} · ↑/↓ or wheel scroll · PgUp/PgDn page · Ctrl-T threads`}
       </Text>
     </Box>
   );
@@ -417,7 +467,9 @@ const ReasoningPanel = ({ state }: { state: CockpitState }) => (
 );
 
 export const ConversationPanel = ({ transcript }: { transcript: TranscriptViewport }) => {
-  const position = transcript.total ? `page ${transcript.page}/${transcript.pages}` : "empty";
+  const position = transcript.total
+    ? `${transcript.start + 1}–${transcript.end}/${transcript.total}`
+    : "empty";
   const scroll = `${transcript.start > 0 ? "↑ older" : ""}${transcript.start > 0 && transcript.end < transcript.total ? " · " : ""}${transcript.end < transcript.total ? "↓ newer" : ""}`;
   return (
     <Panel title={`CONVERSATION ${position}${scroll ? ` · ${scroll}` : ""}`} flexGrow={3}>
@@ -431,7 +483,8 @@ export const ConversationPanel = ({ transcript }: { transcript: TranscriptViewpo
 };
 
 const TranscriptRow = ({ line }: { line: TranscriptLine }) => {
-  const color = line.role === "user" ? "green" : "cyan";
+  const user = line.role === "user";
+  const color = user ? "#ffb454" : "#59c2ff";
   if (line.kind !== "content") {
     return (
       <Text bold color={color} wrap="truncate-end">
@@ -443,11 +496,11 @@ const TranscriptRow = ({ line }: { line: TranscriptLine }) => {
     <Box
       width="100%"
       minHeight={1}
-      backgroundColor={line.role === "user" ? "#173126" : "#172638"}
+      backgroundColor={user ? "#35220f" : "#10283a"}
       overflow="hidden"
     >
       <Text color={color}>│ </Text>
-      <Text color="white" wrap="truncate-end">{line.text}</Text>
+      <Text color={user ? "#fff0d2" : "#e4f4ff"} wrap="truncate-end">{line.text}</Text>
     </Box>
   );
 };
