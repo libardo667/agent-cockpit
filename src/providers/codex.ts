@@ -1,0 +1,363 @@
+import { EventEmitter } from "node:events";
+
+import { asRecord } from "../protocol/json-rpc.js";
+import {
+  startCodexTransport,
+  type CodexProcessTransport,
+  type CodexTransportMode,
+} from "../protocol/codex-process.js";
+import type {
+  AgentProvider,
+  PendingRequest,
+  PlanStep,
+  ProviderEvent,
+  RawItem,
+  RequestId,
+  RpcNotification,
+  RpcRequest,
+  RpcTransport,
+} from "../protocol/types.js";
+
+interface CodexProviderOptions {
+  cwd: string;
+  codexBinary?: string;
+  model?: string;
+  transportMode?: CodexTransportMode;
+  rpc?: RpcTransport;
+}
+
+interface ServerRequestRecord {
+  method: string;
+  params: Record<string, unknown>;
+}
+
+export class CodexProvider extends EventEmitter implements AgentProvider {
+  readonly #options: CodexProviderOptions;
+  readonly #requests = new Map<RequestId, ServerRequestRecord>();
+  #rpc: RpcTransport | null;
+  #process: CodexProcessTransport | null = null;
+  #threadId: string | null = null;
+  #activeTurnId: string | null = null;
+  #transportKind: "shared" | "private" = "private";
+  #started = false;
+
+  constructor(options: CodexProviderOptions) {
+    super();
+    this.#options = options;
+    this.#rpc = options.rpc ?? null;
+  }
+
+  async start(): Promise<void> {
+    if (this.#started) return;
+    this.#started = true;
+    if (!this.#rpc) {
+      this.#process = await startCodexTransport(
+        this.#options.cwd,
+        this.#options.codexBinary,
+        this.#options.transportMode,
+      );
+      this.#rpc = this.#process.rpc;
+      this.#transportKind = this.#process.kind;
+    }
+    const rpc = this.#rpc;
+    this.#attach(rpc);
+
+    await rpc.request("initialize", {
+      clientInfo: {
+        name: "agent_cockpit",
+        title: "Agent Cockpit",
+        version: "0.1.0",
+      },
+    });
+    rpc.notify("initialized", {});
+
+    const startParams: Record<string, unknown> = {
+      cwd: this.#options.cwd,
+      serviceName: "agent-cockpit",
+    };
+    if (this.#options.model) startParams.model = this.#options.model;
+    const response = asRecord(await rpc.request("thread/start", startParams));
+    const thread = asRecord(response.thread);
+    this.#threadId = String(thread.id);
+    this.#emit({
+      type: "session.ready",
+      threadId: this.#threadId,
+      model: String(response.model ?? this.#options.model ?? "default"),
+      cwd: String(response.cwd ?? this.#options.cwd),
+      approvalPolicy: String(response.approvalPolicy ?? "default"),
+      sandbox: sandboxName(response.sandbox),
+      transport: this.#transportKind,
+    });
+  }
+
+  async send(text: string): Promise<void> {
+    const rpc = this.#requireRpc();
+    if (!this.#threadId) throw new Error("Codex thread is not ready");
+    const input = [{ type: "text", text }];
+    if (this.#activeTurnId) {
+      await rpc.request("turn/steer", {
+        threadId: this.#threadId,
+        expectedTurnId: this.#activeTurnId,
+        input,
+      });
+      return;
+    }
+    const response = asRecord(
+      await rpc.request("turn/start", {
+        threadId: this.#threadId,
+        cwd: this.#options.cwd,
+        input,
+      }),
+    );
+    const turn = asRecord(response.turn);
+    if (turn.id) {
+      this.#activeTurnId = String(turn.id);
+      this.#emit({ type: "turn.started", turnId: this.#activeTurnId });
+    }
+  }
+
+  async interrupt(): Promise<void> {
+    if (!this.#threadId || !this.#activeTurnId) return;
+    await this.#requireRpc().request("turn/interrupt", {
+      threadId: this.#threadId,
+      turnId: this.#activeTurnId,
+    });
+  }
+
+  resolveRequest(id: RequestId, decision: unknown): void {
+    const pending = this.#requests.get(id);
+    if (!pending) return;
+    const rpc = this.#requireRpc();
+    if (isCommandApproval(pending.method) || isFileApproval(pending.method)) {
+      rpc.respond(id, { decision });
+    } else if (pending.method === "item/permissions/requestApproval") {
+      const accept = decision === "accept" || decision === "acceptForSession";
+      const requested = asRecord(pending.params.permissions);
+      rpc.respond(id, {
+        permissions: accept ? grantedPermissions(requested) : {},
+        scope: decision === "acceptForSession" ? "session" : "turn",
+      });
+    } else if (isUserInputRequest(pending.method)) {
+      rpc.respond(id, normalizeAnswers(decision));
+    } else {
+      rpc.respondError(id, -32601, `Unsupported client request: ${pending.method}`);
+    }
+    this.#requests.delete(id);
+    this.#emit({ type: "request.resolved", requestId: id });
+  }
+
+  close(): void {
+    this.#process?.stop();
+    this.#rpc?.close();
+  }
+
+  #attach(rpc: RpcTransport): void {
+    rpc.on("notification", (notification: RpcNotification) => this.#onNotification(notification));
+    rpc.on("request", (request: RpcRequest) => this.#onRequest(request));
+    rpc.on("protocolError", (error: Error) => this.#emit({ type: "error", message: error.message }));
+    rpc.on("stderr", (message: string) => {
+      const trimmed = message.trim();
+      if (trimmed) this.#emit({ type: "warning", message: trimmed });
+    });
+    rpc.on("close", (error: Error) =>
+      this.#emit({ type: "transport.closed", message: error.message }),
+    );
+  }
+
+  #onNotification(notification: RpcNotification): void {
+    const params = notification.params;
+    switch (notification.method) {
+      case "turn/started": {
+        const turn = asRecord(params.turn);
+        if (!turn.id) return;
+        this.#activeTurnId = String(turn.id);
+        this.#emit({ type: "turn.started", turnId: this.#activeTurnId });
+        return;
+      }
+      case "turn/completed": {
+        const turn = asRecord(params.turn);
+        const turnId = String(turn.id ?? this.#activeTurnId ?? "unknown");
+        const error = asRecord(turn.error);
+        this.#activeTurnId = null;
+        const event: ProviderEvent = error.message
+          ? {
+              type: "turn.completed",
+              turnId,
+              status: String(turn.status ?? "failed"),
+              error: String(error.message),
+            }
+          : { type: "turn.completed", turnId, status: String(turn.status ?? "completed") };
+        this.#emit(event);
+        return;
+      }
+      case "turn/plan/updated":
+        this.#emit({
+          type: "plan.updated",
+          steps: Array.isArray(params.plan) ? (params.plan as PlanStep[]) : [],
+          ...(typeof params.explanation === "string" ? { explanation: params.explanation } : {}),
+        });
+        return;
+      case "turn/diff/updated":
+        this.#emit({ type: "diff.updated", diff: String(params.diff ?? "") });
+        return;
+      case "item/started":
+        this.#emit({ type: "item.started", item: asRecord(params.item) as RawItem });
+        return;
+      case "item/completed":
+        this.#emit({ type: "item.completed", item: asRecord(params.item) as RawItem });
+        return;
+      case "item/commandExecution/outputDelta":
+        this.#emit({
+          type: "item.output",
+          itemId: String(params.itemId),
+          delta: String(params.delta ?? ""),
+        });
+        return;
+      case "item/agentMessage/delta":
+        this.#emit({
+          type: "message.delta",
+          itemId: String(params.itemId),
+          delta: String(params.delta ?? ""),
+        });
+        return;
+      case "item/reasoning/summaryTextDelta":
+        this.#emit({
+          type: "reasoning.delta",
+          itemId: String(params.itemId),
+          delta: String(params.delta ?? ""),
+        });
+        return;
+      case "thread/tokenUsage/updated": {
+        const usage = asRecord(params.tokenUsage);
+        const total = asRecord(usage.total);
+        this.#emit({
+          type: "token.updated",
+          usage: {
+            used: Number(total.totalTokens ?? 0),
+            contextWindow:
+              typeof usage.modelContextWindow === "number" ? usage.modelContextWindow : null,
+          },
+        });
+        return;
+      }
+      case "serverRequest/resolved":
+        if (typeof params.requestId === "number" || typeof params.requestId === "string") {
+          this.#requests.delete(params.requestId);
+          this.#emit({ type: "request.resolved", requestId: params.requestId });
+        }
+        return;
+      case "warning":
+      case "configWarning":
+        this.#emit({
+          type: "warning",
+          message: String(params.message ?? params.summary ?? "Codex warning"),
+        });
+        return;
+      case "error": {
+        const error = asRecord(params.error);
+        this.#emit({ type: "error", message: String(error.message ?? "Codex error") });
+      }
+    }
+  }
+
+  #onRequest(request: RpcRequest): void {
+    if (isSupportedRequest(request.method)) {
+      this.#requests.set(request.id, { method: request.method, params: request.params });
+      this.#emit({ type: "request.received", request: pendingRequest(request) });
+      return;
+    }
+    if (request.method === "mcpServer/elicitation/request") {
+      this.#requireRpc().respond(request.id, { action: "cancel", content: null });
+      this.#emit({
+        type: "warning",
+        message: "An MCP elicitation was cancelled because this MVP cannot render its form yet.",
+      });
+      return;
+    }
+    this.#requireRpc().respondError(request.id, -32601, `Unsupported client request: ${request.method}`);
+    this.#emit({ type: "warning", message: `Unsupported App Server request: ${request.method}` });
+  }
+
+  #requireRpc(): RpcTransport {
+    if (!this.#rpc) throw new Error("Codex transport is not started");
+    return this.#rpc;
+  }
+
+  #emit(event: ProviderEvent): void {
+    this.emit("event", event);
+  }
+}
+
+const sandboxName = (sandbox: unknown): string => {
+  const value = asRecord(sandbox);
+  return String(value.type ?? sandbox ?? "default");
+};
+
+const isCommandApproval = (method: string): boolean =>
+  method === "item/commandExecution/requestApproval" || method === "execCommandApproval";
+
+const isFileApproval = (method: string): boolean =>
+  method === "item/fileChange/requestApproval" || method === "applyPatchApproval";
+
+const isUserInputRequest = (method: string): boolean =>
+  method === "item/tool/requestUserInput" || method === "tool/requestUserInput";
+
+const isSupportedRequest = (method: string): boolean =>
+  isCommandApproval(method) ||
+  isFileApproval(method) ||
+  isUserInputRequest(method) ||
+  method === "item/permissions/requestApproval";
+
+const pendingRequest = (request: RpcRequest): PendingRequest => {
+  const params = request.params;
+  if (isCommandApproval(request.method)) {
+    return {
+      id: request.id,
+      kind: "commandApproval",
+      title: params.networkApprovalContext ? "Allow network access" : "Run command",
+      detail: String(params.command ?? params.reason ?? "Command approval requested"),
+      raw: params,
+    };
+  }
+  if (isFileApproval(request.method)) {
+    return {
+      id: request.id,
+      kind: "fileApproval",
+      title: "Apply file changes",
+      detail: String(params.reason ?? params.grantRoot ?? "File approval requested"),
+      raw: params,
+    };
+  }
+  if (request.method === "item/permissions/requestApproval") {
+    return {
+      id: request.id,
+      kind: "permissionApproval",
+      title: "Grant additional permissions",
+      detail: String(params.reason ?? JSON.stringify(params.permissions ?? {})),
+      raw: params,
+    };
+  }
+  const questions = Array.isArray(params.questions) ? params.questions : [];
+  const first = asRecord(questions[0]);
+  return {
+    id: request.id,
+    kind: "userInput",
+    title: String(first.header ?? "Question"),
+    detail: String(first.question ?? "Codex needs your input"),
+    raw: params,
+  };
+};
+
+const grantedPermissions = (requested: Record<string, unknown>): Record<string, unknown> => {
+  const granted: Record<string, unknown> = {};
+  if (requested.network !== null && requested.network !== undefined) granted.network = requested.network;
+  if (requested.fileSystem !== null && requested.fileSystem !== undefined) {
+    granted.fileSystem = requested.fileSystem;
+  }
+  return granted;
+};
+
+const normalizeAnswers = (decision: unknown): Record<string, unknown> => {
+  const value = asRecord(decision);
+  return "answers" in value ? value : { answers: {} };
+};

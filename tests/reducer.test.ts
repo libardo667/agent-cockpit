@@ -1,0 +1,117 @@
+import { describe, expect, it } from "vitest";
+
+import { createInitialState, reduceEvent } from "../src/state/reducer.js";
+
+describe("cockpit state reducer", () => {
+  it("keeps plan, command, approval, diff, and terminal evidence coherent", () => {
+    let state = createInitialState("/work/repo");
+
+    state = reduceEvent(state, {
+      type: "session.ready",
+      threadId: "thread-1",
+      model: "test-model",
+      cwd: "/work/repo",
+      approvalPolicy: "on-request",
+      sandbox: "workspace-write",
+    });
+    state = reduceEvent(state, { type: "turn.started", turnId: "turn-1" });
+    state = reduceEvent(state, {
+      type: "plan.updated",
+      steps: [
+        { step: "Inspect", status: "completed" },
+        { step: "Implement", status: "inProgress" },
+      ],
+    });
+    state = reduceEvent(state, {
+      type: "item.started",
+      item: {
+        id: "cmd-1",
+        type: "commandExecution",
+        command: "npm test",
+        cwd: "/work/repo",
+        status: "inProgress",
+      },
+    });
+    state = reduceEvent(state, {
+      type: "item.output",
+      itemId: "cmd-1",
+      delta: "12 tests passed\n",
+    });
+    state = reduceEvent(state, {
+      type: "request.received",
+      request: {
+        id: 8,
+        kind: "commandApproval",
+        title: "Run command",
+        detail: "npm test",
+        raw: {},
+      },
+    });
+
+    expect(state.pendingRequests).toHaveLength(1);
+    expect(state.activities[0]).toMatchObject({
+      id: "cmd-1",
+      status: "inProgress",
+      output: "12 tests passed\n",
+    });
+
+    state = reduceEvent(state, { type: "request.resolved", requestId: 8 });
+    state = reduceEvent(state, {
+      type: "diff.updated",
+      diff: [
+        "diff --git a/src/a.ts b/src/a.ts",
+        "--- a/src/a.ts",
+        "+++ b/src/a.ts",
+        "@@ -1 +1,2 @@",
+        "-old",
+        "+new",
+        "+line",
+      ].join("\n"),
+    });
+    state = reduceEvent(state, {
+      type: "item.completed",
+      item: {
+        id: "cmd-1",
+        type: "commandExecution",
+        command: "npm test",
+        cwd: "/work/repo",
+        status: "completed",
+        exitCode: 0,
+        durationMs: 1234,
+        aggregatedOutput: "12 tests passed\n",
+      },
+    });
+    state = reduceEvent(state, { type: "turn.completed", turnId: "turn-1", status: "completed" });
+
+    expect(state.pendingRequests).toHaveLength(0);
+    expect(state.diff).toEqual({
+      raw: expect.any(String),
+      files: ["src/a.ts"],
+      additions: 2,
+      deletions: 1,
+    });
+    expect(state.activities[0]).toMatchObject({
+      status: "completed",
+      exitCode: 0,
+      durationMs: 1234,
+    });
+    expect(state.turnStatus).toBe("completed");
+    expect(state.activeTurnId).toBeNull();
+  });
+
+  it("records a completed item even if its start event was missed", () => {
+    const state = reduceEvent(createInitialState("/work/repo"), {
+      type: "item.completed",
+      item: {
+        id: "edit-1",
+        type: "fileChange",
+        status: "completed",
+        changes: [{ path: "/work/repo/src/a.ts", kind: "update" }],
+      },
+    });
+
+    expect(state.activities).toEqual([
+      expect.objectContaining({ id: "edit-1", kind: "file", status: "completed" }),
+    ]);
+  });
+});
