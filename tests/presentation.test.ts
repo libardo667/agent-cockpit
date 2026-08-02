@@ -68,14 +68,14 @@ describe("cockpit presentation", () => {
       "turn-2",
     ]);
     expect(transcriptToggleKeys(lines)).toEqual([
-      "turn-1:message:user-1",
-      "turn-1:message:agent-1",
-      "turn-2:message:user-2",
-      "turn-2:plan:plan-2",
-      "turn-2:reasoning:reason-2",
-      "turn-2:activity:cmd-2",
-      "turn-2:activity-output:cmd-2",
-      "turn-2:message:agent-2",
+      "turn-1:message:turn-1::user-1",
+      "turn-1:message:turn-1::agent-1",
+      "turn-2:message:turn-2::user-2",
+      "turn-2:plan:turn-2::plan-2",
+      "turn-2:reasoning:turn-2::reason-2",
+      "turn-2:activity:turn-2::cmd-2",
+      "turn-2:activity-output:turn-2::cmd-2",
+      "turn-2:message:turn-2::agent-2",
     ]);
     expect(lines.some((line) => line.text.includes("[+] ACTIVITY: COMMAND"))).toBe(true);
     expect(lines.some((line) => line.text.includes("[+] ACTIVITY: OUTPUT"))).toBe(true);
@@ -87,12 +87,15 @@ describe("cockpit presentation", () => {
     const expandedActivities = buildTranscriptLines(
       state,
       42,
-      new Set(["turn-2:activity:cmd-2", "turn-2:activity-output:cmd-2"]),
+      new Set([
+        "turn-2:activity:turn-2::cmd-2",
+        "turn-2:activity-output:turn-2::cmd-2",
+      ]),
     );
     expect(expandedActivities).toEqual(
       expect.arrayContaining([
-        expect.objectContaining({ toggleKey: "turn-2:activity:cmd-2", text: expect.stringContaining("[−] ACTIVITY: COMMAND") }),
-        expect.objectContaining({ toggleKey: "turn-2:activity-output:cmd-2", text: expect.stringContaining("[−] ACTIVITY: OUTPUT") }),
+        expect.objectContaining({ toggleKey: "turn-2:activity:turn-2::cmd-2", text: expect.stringContaining("[−] ACTIVITY: COMMAND") }),
+        expect.objectContaining({ toggleKey: "turn-2:activity-output:turn-2::cmd-2", text: expect.stringContaining("[−] ACTIVITY: OUTPUT") }),
       ]),
     );
     expect(expandedActivities.some((line) => line.text.includes("npm test"))).toBe(true);
@@ -157,13 +160,13 @@ describe("cockpit presentation", () => {
     });
 
     expect(transcriptToggleKeys(buildTranscriptLines(state, 52))).toEqual([
-      "turn-live:message:user-live",
-      "turn-live:reasoning:reason-live",
-      "turn-live:message:working-live",
+      "turn-live:message:turn-live::user-live",
+      "turn-live:reasoning:turn-live::reason-live",
+      "turn-live:message:turn-live::working-live",
       "turn-live:turn-plan:turn-live",
-      "turn-live:activity:command-live",
-      "turn-live:activity-output:command-live",
-      "turn-live:message:final-live",
+      "turn-live:activity:turn-live::command-live",
+      "turn-live:activity-output:turn-live::command-live",
+      "turn-live:message:turn-live::final-live",
     ]);
   });
 

@@ -80,6 +80,7 @@ export interface CockpitState {
   turnOrder: string[];
   turnPlans: Record<string, TurnPlan>;
   transcriptEntries: TranscriptEntry[];
+  itemAliases: Record<string, string>;
   pendingRequests: PendingRequest[];
   diff: DiffSummary;
   tokenUsage: TokenUsage | null;
@@ -109,6 +110,7 @@ export const createInitialState = (cwd: string): CockpitState => ({
   turnOrder: [],
   turnPlans: {},
   transcriptEntries: [],
+  itemAliases: {},
   pendingRequests: [],
   diff: { raw: "", files: [], additions: 0, deletions: 0 },
   tokenUsage: null,
@@ -199,11 +201,12 @@ export const reduceEvent = (state: CockpitState, event: ProviderEvent): CockpitS
         event.type === "item.completed",
       );
     case "item.output": {
-      const turnId = event.turnId ?? activityTurnId(state.activities, event.itemId) ?? state.activeTurnId;
+      const turnId = event.turnId ?? state.activeTurnId ?? activityTurnId(state.activities, event.itemId);
+      const sourceId = resolveItemId(state.itemAliases, scopedItemId(turnId, event.itemId));
       return {
         ...state,
         activities: state.activities.map((activity) =>
-          activity.id === event.itemId
+          activity.id === sourceId
             ? {
                 ...activity,
                 turnId: event.turnId ?? activity.turnId,
@@ -214,18 +217,19 @@ export const reduceEvent = (state: CockpitState, event: ProviderEvent): CockpitS
         transcriptEntries: appendTranscriptEntry(
           state.transcriptEntries,
           "activityOutput",
-          event.itemId,
+          sourceId,
           turnId,
         ),
         turnOrder: appendTurn(state.turnOrder, turnId),
       };
     }
     case "plan.delta": {
-      const turnId = event.turnId ?? activityTurnId(state.activities, event.itemId) ?? state.activeTurnId;
+      const turnId = event.turnId ?? state.activeTurnId ?? activityTurnId(state.activities, event.itemId);
+      const sourceId = resolveItemId(state.itemAliases, scopedItemId(turnId, event.itemId));
       return {
         ...state,
         activities: state.activities.map((activity) =>
-          activity.id === event.itemId
+          activity.id === sourceId
             ? {
                 ...activity,
                 turnId: turnId ?? activity.turnId,
@@ -236,58 +240,67 @@ export const reduceEvent = (state: CockpitState, event: ProviderEvent): CockpitS
         transcriptEntries: appendTranscriptEntry(
           state.transcriptEntries,
           "plan",
-          event.itemId,
+          sourceId,
           turnId,
         ),
         turnOrder: appendTurn(state.turnOrder, turnId),
       };
     }
-    case "message.delta":
+    case "message.delta": {
+      const turnId = event.turnId ?? state.activeTurnId;
+      const sourceId = resolveItemId(state.itemAliases, scopedItemId(turnId, event.itemId));
       return {
         ...state,
         messages: upsertMessage(
           state.messages,
-          event.itemId,
+          sourceId,
           "assistant",
           event.delta,
           event.phase,
-          event.turnId ?? state.activeTurnId,
+          turnId,
         ),
         transcriptEntries: appendTranscriptEntry(
           state.transcriptEntries,
           "message",
-          event.itemId,
-          event.turnId ?? state.activeTurnId,
+          sourceId,
+          turnId,
         ),
-        turnOrder: appendTurn(state.turnOrder, event.turnId ?? state.activeTurnId),
+        turnOrder: appendTurn(state.turnOrder, turnId),
       };
-    case "reasoning.delta":
+    }
+    case "reasoning.delta": {
+      const turnId = event.turnId ?? state.activeTurnId;
+      const sourceId = resolveItemId(state.itemAliases, scopedItemId(turnId, event.itemId));
       return {
         ...state,
         reasoning: `${state.reasoning}${event.delta}`,
         activities: upsertReasoningActivity(
           state.activities,
-          event.itemId,
+          sourceId,
           event.delta,
-          event.turnId ?? state.activeTurnId,
+          turnId,
         ),
         transcriptEntries: appendTranscriptEntry(
           state.transcriptEntries,
           "reasoning",
-          event.itemId,
-          event.turnId ?? state.activeTurnId,
+          sourceId,
+          turnId,
         ),
-        turnOrder: appendTurn(state.turnOrder, event.turnId ?? state.activeTurnId),
+        turnOrder: appendTurn(state.turnOrder, turnId),
       };
-    case "reasoning.part":
+    }
+    case "reasoning.part": {
+      const turnId = event.turnId ?? state.activeTurnId;
+      const sourceId = resolveItemId(state.itemAliases, scopedItemId(turnId, event.itemId));
       return {
         ...state,
         activities: addReasoningBoundary(
           state.activities,
-          event.itemId,
-          event.turnId ?? state.activeTurnId,
+          sourceId,
+          turnId,
         ),
       };
+    }
     case "request.received":
       return {
         ...state,
@@ -362,30 +375,50 @@ const applyItem = (
   item: RawItem,
   completed: boolean,
   preserveNewer = false,
+  authoritativeIds: ReadonlySet<string> = new Set(),
 ): CockpitState => {
   const turnId = item.turnId ?? state.activeTurnId;
+  const sourceId = resolveItemId(state.itemAliases, scopedItemId(turnId, item.id));
+  const storedItem = sourceId === item.id ? item : { ...item, id: sourceId };
   if (item.type === "agentMessage") {
     const incomingText = item.text ?? "";
-    const existing = state.messages.find((message) => message.id === item.id);
-    const text = existing && preserveNewer ? longer(incomingText, existing.text) : incomingText;
+    const existing = state.messages.find((message) => message.id === sourceId);
+    const aliasIds = preserveNewer
+      ? messageAliasIds(
+          state.messages,
+          sourceId,
+          turnId,
+          "assistant",
+          item.phase,
+          incomingText,
+          authoritativeIds,
+        )
+      : [];
+    const aliases = state.messages.filter((message) => aliasIds.includes(message.id));
+    const text = preserveNewer
+      ? longestValue([incomingText, existing?.text ?? "", ...aliases.map((message) => message.text)])
+      : incomingText;
+    const withoutAliases = state.messages.filter((message) => !aliasIds.includes(message.id));
     const messages = existing
-      ? state.messages.map((message) =>
-          message.id === item.id
+      ? withoutAliases.map((message) =>
+          message.id === sourceId
             ? item.phase === undefined
               ? { ...message, text, turnId: turnId ?? message.turnId }
               : { ...message, text, phase: item.phase, turnId: turnId ?? message.turnId }
             : message,
         )
-      : [...state.messages, message(item.id, "assistant", text, item.phase, turnId)];
+      : [...withoutAliases, message(sourceId, "assistant", text, item.phase, turnId)];
+    const transcriptEntries = appendTranscriptEntry(
+      coalesceTranscriptSources(state.transcriptEntries, aliasIds, sourceId, turnId),
+      "message",
+      sourceId,
+      turnId,
+    );
     return {
       ...state,
       messages,
-      transcriptEntries: appendTranscriptEntry(
-        state.transcriptEntries,
-        "message",
-        item.id,
-        turnId,
-      ),
+      transcriptEntries,
+      itemAliases: addItemAliases(state.itemAliases, aliasIds, sourceId),
       turnOrder: appendTurn(state.turnOrder, turnId),
     };
   }
@@ -399,59 +432,90 @@ const applyItem = (
         entry.text === text &&
         (entry.turnId === null || entry.turnId === turnId),
     );
-    const messages = optimistic
-      ? state.messages.map((entry) =>
-          entry.id === optimistic.id
-            ? { ...entry, id: item.id, turnId: turnId ?? entry.turnId }
-            : entry,
-        )
-      : state.messages.some((entry) => entry.id === item.id)
-        ? state.messages.map((entry) =>
-            entry.id === item.id ? { ...entry, text, turnId: turnId ?? entry.turnId } : entry,
+    const aliasIds = unique([
+      ...(optimistic ? [optimistic.id] : []),
+      ...(preserveNewer
+        ? messageAliasIds(
+            state.messages,
+            sourceId,
+            turnId,
+            "user",
+            undefined,
+            text,
+            authoritativeIds,
           )
-        : [...state.messages, message(item.id, "user", text, undefined, turnId)];
-    const renamedEntries = optimistic
-      ? renameTranscriptSource(state.transcriptEntries, "message", optimistic.id, item.id, turnId)
-      : state.transcriptEntries;
+        : []),
+    ]);
+    const existing = state.messages.find((entry) => entry.id === sourceId);
+    const withoutAliases = state.messages.filter((entry) => !aliasIds.includes(entry.id));
+    const messages = existing
+      ? withoutAliases.map((entry) =>
+          entry.id === sourceId ? { ...entry, text, turnId: turnId ?? entry.turnId } : entry,
+        )
+      : [...withoutAliases, message(sourceId, "user", text, undefined, turnId)];
+    const transcriptEntries = appendTranscriptEntry(
+      coalesceTranscriptSources(state.transcriptEntries, aliasIds, sourceId, turnId),
+      "message",
+      sourceId,
+      turnId,
+    );
     return {
       ...state,
       messages,
-      transcriptEntries: appendTranscriptEntry(renamedEntries, "message", item.id, turnId),
+      transcriptEntries,
+      itemAliases: addItemAliases(state.itemAliases, aliasIds, sourceId),
       turnOrder: appendTurn(state.turnOrder, turnId),
     };
   }
 
-  const next = activityFromItem(item, completed);
-  const prior = state.activities.find((activity) => activity.id === item.id);
-  const merged = prior
+  const next = activityFromItem(storedItem, completed);
+  const prior = state.activities.find((activity) => activity.id === sourceId);
+  const aliasIds = preserveNewer
+    ? activityAliasIds(state.activities, sourceId, next, authoritativeIds)
+    : [];
+  const aliases = state.activities.filter((activity) => aliasIds.includes(activity.id));
+  const merged = prior || aliases.length
     ? {
-        ...prior,
+        ...(prior ?? (aliases[0] as Activity)),
         ...next,
-        output:
-          item.type === "plan" && completed
+        detail: preserveNewer
+          ? longestValue([
+              next.detail,
+              prior?.detail ?? "",
+              ...aliases.map((activity) => activity.detail),
+            ])
+          : next.detail,
+        output: preserveNewer
+          ? longestValue([
+              next.output,
+              prior?.output ?? "",
+              ...aliases.map((activity) => activity.output),
+            ])
+          : item.type === "plan" && completed
             ? next.output
-            : longer(item.aggregatedOutput ?? "", prior.output),
+            : longestValue([next.output, prior?.output ?? ""]),
       }
     : next;
+  const withoutAliases = state.activities.filter((activity) => !aliasIds.includes(activity.id));
   const activities = prior
-    ? state.activities.map((activity) => (activity.id === item.id ? merged : activity))
-    : [...state.activities, merged];
+    ? withoutAliases.map((activity) => (activity.id === sourceId ? merged : activity))
+    : [...withoutAliases, merged];
   const entryKind: TranscriptEntryKind = item.type === "plan"
     ? "plan"
     : item.type === "reasoning"
       ? "reasoning"
       : "activity";
   let transcriptEntries = appendTranscriptEntry(
-    state.transcriptEntries,
+    coalesceTranscriptSources(state.transcriptEntries, aliasIds, sourceId, turnId),
     entryKind,
-    item.id,
+    sourceId,
     turnId,
   );
   if (entryKind === "activity" && merged.output) {
     transcriptEntries = appendTranscriptEntry(
       transcriptEntries,
       "activityOutput",
-      item.id,
+      sourceId,
       turnId,
     );
   }
@@ -459,6 +523,7 @@ const applyItem = (
     ...state,
     activities,
     transcriptEntries,
+    itemAliases: addItemAliases(state.itemAliases, aliasIds, sourceId),
     turnOrder: appendTurn(state.turnOrder, turnId),
   };
 };
@@ -472,6 +537,7 @@ const loadHistory = (state: CockpitState, items: RawItem[]): CockpitState => {
     turnOrder: [],
     turnPlans: {},
     transcriptEntries: [],
+    itemAliases: {},
   };
   for (const item of items) {
     next = applyItem(next, item, true);
@@ -487,15 +553,16 @@ const syncHistory = (
   syncedAt: number,
 ): CockpitState => {
   let next = state;
+  const authoritativeIds = new Set(items.map((item) => scopedItemId(item.turnId, item.id)));
   for (const item of items) {
-    next = applyItem(next, item, item.status !== "inProgress", true);
+    next = applyItem(next, item, item.status !== "inProgress", true, authoritativeIds);
   }
   const storedOrder = items.flatMap((item) => (item.turnId ? [item.turnId] : []));
   const reconciledOrder = [
     ...new Set(storedOrder),
     ...next.turnOrder.filter((turnId) => !storedOrder.includes(turnId)),
   ];
-  const itemOrder = items.map((item) => item.id);
+  const itemOrder = items.map((item) => scopedItemId(item.turnId, item.id));
   const transcriptOrder = items.flatMap(transcriptEntryIdsForItem);
   return {
     ...next,
@@ -680,40 +747,26 @@ const appendTranscriptEntry = (
   return entries;
 };
 
-const renameTranscriptSource = (
-  entries: TranscriptEntry[],
-  kind: TranscriptEntryKind,
-  priorSourceId: string,
-  sourceId: string,
-  turnId: string | null | undefined,
-): TranscriptEntry[] => entries.map((entry) =>
-  entry.kind === kind && entry.sourceId === priorSourceId
-    ? {
-        ...entry,
-        id: transcriptEntryId(kind, sourceId),
-        sourceId,
-        turnId: turnId ?? entry.turnId,
-      }
-    : entry,
-);
-
 const transcriptEntryId = (kind: TranscriptEntryKind, sourceId: string): string =>
   `${kind === "turnPlan" ? "turn-plan" : kind === "activityOutput" ? "activity-output" : kind}:${sourceId}`;
 
 const transcriptEntryIdsForItem = (item: RawItem): string[] => {
+  const sourceId = scopedItemId(item.turnId, item.id);
   if (item.type === "userMessage" || item.type === "agentMessage") {
-    return [transcriptEntryId("message", item.id)];
+    return [transcriptEntryId("message", sourceId)];
   }
-  if (item.type === "plan") return [transcriptEntryId("plan", item.id)];
-  if (item.type === "reasoning") return [transcriptEntryId("reasoning", item.id)];
+  if (item.type === "plan") return [transcriptEntryId("plan", sourceId)];
+  if (item.type === "reasoning") return [transcriptEntryId("reasoning", sourceId)];
   return [
-    transcriptEntryId("activity", item.id),
-    ...(item.aggregatedOutput ? [transcriptEntryId("activityOutput", item.id)] : []),
+    transcriptEntryId("activity", sourceId),
+    ...(item.aggregatedOutput ? [transcriptEntryId("activityOutput", sourceId)] : []),
   ];
 };
 
 const activityTurnId = (activities: Activity[], id: string): string | null =>
-  activities.find((activity) => activity.id === id)?.turnId ?? null;
+  activities.findLast(
+    (activity) => activity.id === id || activity.id.endsWith(`::${id}`),
+  )?.turnId ?? null;
 
 const appendTurn = (turnOrder: string[], turnId: string | null | undefined): string[] =>
   turnId ? appendUnique(turnOrder, turnId) : turnOrder;
@@ -721,8 +774,133 @@ const appendTurn = (turnOrder: string[], turnId: string | null | undefined): str
 const appendUnique = (values: string[], value: string): string[] =>
   values.includes(value) ? values : [...values, value];
 
-const longer = (candidate: string, current: string): string =>
-  candidate.length >= current.length ? candidate : current;
+const unique = (values: string[]): string[] => [...new Set(values)];
+
+// `thread/resume` uses turn-local item ids while `thread/read` can assign new
+// persisted ids to those same entries. The turn scope prevents item-N from one
+// turn overwriting item-N from another before the two representations converge.
+const scopedItemId = (turnId: string | null | undefined, itemId: string): string =>
+  turnId ? `${turnId}::${itemId}` : itemId;
+
+const resolveItemId = (aliases: Record<string, string>, itemId: string): string => {
+  let resolved = itemId;
+  const visited = new Set<string>();
+  while (aliases[resolved] && !visited.has(resolved)) {
+    visited.add(resolved);
+    resolved = aliases[resolved] as string;
+  }
+  return resolved;
+};
+
+const normalizedText = (value: string): string => value.replace(/\s+/gu, " ").trim();
+
+const compatibleText = (left: string, right: string): boolean => {
+  const normalizedLeft = normalizedText(left);
+  const normalizedRight = normalizedText(right);
+  if (!normalizedLeft || !normalizedRight) return false;
+  return normalizedLeft === normalizedRight
+    || normalizedLeft.includes(normalizedRight)
+    || normalizedRight.includes(normalizedLeft);
+};
+
+const messageAliasIds = (
+  messages: ChatMessage[],
+  sourceId: string,
+  turnId: string | null | undefined,
+  role: ChatMessage["role"],
+  phase: string | undefined,
+  text: string,
+  authoritativeIds: ReadonlySet<string>,
+): string[] => {
+  const candidates = messages.filter((candidate) =>
+    candidate.id !== sourceId
+    && !authoritativeIds.has(candidate.id)
+    && candidate.turnId === (turnId ?? null)
+    && candidate.role === role
+    && candidate.phase === phase
+    && compatibleText(candidate.text, text),
+  );
+  const exact = candidates.find(
+    (candidate) => normalizedText(candidate.text) === normalizedText(text),
+  );
+  const alias = exact ?? candidates.at(-1);
+  return alias ? [alias.id] : [];
+};
+
+const activityBody = (activity: Activity): string =>
+  [activity.detail, activity.output].filter(Boolean).join("\n");
+
+const activityAliasIds = (
+  activities: Activity[],
+  sourceId: string,
+  incoming: Activity,
+  authoritativeIds: ReadonlySet<string>,
+): string[] => {
+  const candidates = activities.filter((candidate) =>
+    candidate.id !== sourceId
+    && !authoritativeIds.has(candidate.id)
+    && candidate.turnId === incoming.turnId
+    && candidate.kind === incoming.kind
+    && compatibleText(activityBody(candidate), activityBody(incoming)),
+  );
+  if (incoming.kind === "reasoning") return candidates.map((candidate) => candidate.id);
+  const exact = candidates.find(
+    (candidate) => normalizedText(activityBody(candidate)) === normalizedText(activityBody(incoming)),
+  );
+  const alias = exact ?? candidates.at(-1);
+  return alias ? [alias.id] : [];
+};
+
+const longestValue = (values: string[]): string =>
+  values.reduce((longest, value) => value.length > longest.length ? value : longest, "");
+
+const coalesceTranscriptSources = (
+  entries: TranscriptEntry[],
+  aliasIds: string[],
+  sourceId: string,
+  turnId: string | null | undefined,
+): TranscriptEntry[] => {
+  let next = entries;
+  for (const aliasId of aliasIds) {
+    for (const aliasEntry of next.filter((entry) => entry.sourceId === aliasId)) {
+      const targetId = transcriptEntryId(aliasEntry.kind, sourceId);
+      const targetExists = next.some(
+        (entry) => entry.id === targetId && entry.id !== aliasEntry.id,
+      );
+      next = targetExists
+        ? next.filter((entry) => entry.id !== aliasEntry.id)
+        : next.map((entry) => entry.id === aliasEntry.id
+          ? {
+              ...entry,
+              id: targetId,
+              sourceId,
+              turnId: turnId ?? entry.turnId,
+            }
+          : entry);
+    }
+  }
+  const emitted = new Set<string>();
+  return next.filter((entry) => {
+    if (emitted.has(entry.id)) return false;
+    emitted.add(entry.id);
+    return true;
+  });
+};
+
+const addItemAliases = (
+  aliases: Record<string, string>,
+  aliasIds: string[],
+  sourceId: string,
+): Record<string, string> => {
+  if (!aliasIds.length) return aliases;
+  const aliasSet = new Set(aliasIds);
+  const next = { ...aliases };
+  for (const aliasId of aliasIds) next[aliasId] = sourceId;
+  for (const [itemId, targetId] of Object.entries(next)) {
+    if (aliasSet.has(targetId)) next[itemId] = sourceId;
+  }
+  return next;
+};
 
 const orderByIds = <T extends { id: string }>(values: T[], ids: string[]): T[] => {
   const rank = new Map(ids.map((id, index) => [id, index]));
