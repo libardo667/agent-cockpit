@@ -13,6 +13,7 @@ describe("cockpit state reducer", () => {
       cwd: "/work/repo",
       approvalPolicy: "on-request",
       sandbox: "workspace-write",
+      reasoningEffort: "medium",
     });
     state = reduceEvent(state, { type: "turn.started", turnId: "turn-1" });
     state = reduceEvent(state, {
@@ -198,6 +199,7 @@ describe("cockpit state reducer", () => {
       cwd: "/work/other",
       approvalPolicy: "on-request",
       sandbox: "workspaceWrite",
+      reasoningEffort: "medium",
       transport: "shared",
     });
     state = reduceEvent(state, {
@@ -231,6 +233,7 @@ describe("cockpit state reducer", () => {
       cwd: "/work/repo",
       approvalPolicy: "never",
       sandbox: "workspaceWrite",
+      reasoningEffort: "medium",
       transport: "shared",
     });
     state = reduceEvent(state, { type: "turn.started", turnId: "turn-2" });
@@ -303,5 +306,37 @@ describe("cockpit state reducer", () => {
       "A newer streamed response",
     );
     expect(state.lastSyncedAt).toBe(1234);
+  });
+
+  it("keeps the live effort choices and account usage snapshot available to the UI", () => {
+    let state = createInitialState("/work/repo");
+    state = reduceEvent(state, {
+      type: "effort.options",
+      options: [
+        { value: "medium", description: "Balanced" },
+        { value: "high", description: "Deeper reasoning" },
+      ],
+    });
+    state = reduceEvent(state, {
+      type: "settings.updated",
+      model: "test-model",
+      reasoningEffort: "high",
+    });
+    state = reduceEvent(state, {
+      type: "rateLimits.updated",
+      rateLimits: {
+        limitId: "codex",
+        limitName: "Codex",
+        primary: { usedPercent: 25, windowDurationMins: 300, resetsAt: 2_000_000_000 },
+        secondary: { usedPercent: 60, windowDurationMins: 10_080, resetsAt: 2_000_500_000 },
+        planType: "plus",
+      },
+    });
+
+    expect(state.reasoningEffort).toBe("high");
+    expect(state.reasoningEffortOptions.map((option) => option.value)).toEqual(["medium", "high"]);
+    expect(state.rateLimits?.primary).toEqual(
+      expect.objectContaining({ usedPercent: 25, windowDurationMins: 300 }),
+    );
   });
 });

@@ -2,6 +2,11 @@ import { describe, expect, it } from "vitest";
 
 import { createInitialState, reduceEvent } from "../src/state/reducer.js";
 import { parseMouseInput } from "../src/ui/mouse.js";
+import {
+  parseSlashCommand,
+  slashCompletion,
+  slashSuggestions,
+} from "../src/ui/commands.js";
 import { terminalTitle, workspaceName } from "../src/ui/presentation.js";
 import {
   buildTranscriptLines,
@@ -128,5 +133,13 @@ describe("cockpit presentation", () => {
       y: 7,
     });
     expect(parseMouseInput("ordinary input")).toBeNull();
+  });
+
+  it("offers only executable cockpit commands and resolves aliases with arguments", () => {
+    expect(slashSuggestions("/re").map((command) => command.name)).toEqual(["reasoning"]);
+    expect(slashCompletion(slashSuggestions("/us")[0]!)).toBe("/usage");
+    expect(parseSlashCommand("/effort HIGH")).toEqual({ name: "reasoning", argument: "HIGH" });
+    expect(parseSlashCommand("/not-a-command")).toBeNull();
+    expect(slashSuggestions("ordinary prompt")).toEqual([]);
   });
 });

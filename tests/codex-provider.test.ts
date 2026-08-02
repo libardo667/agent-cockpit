@@ -15,6 +15,32 @@ class FakeRpc extends EventEmitter implements RpcTransport {
         cwd: "/work/repo",
         approvalPolicy: "on-request",
         sandbox: { type: "workspaceWrite" },
+        reasoningEffort: "medium",
+      };
+    }
+    if (method === "account/rateLimits/read") {
+      return {
+        rateLimits: {
+          limitId: "codex",
+          limitName: "Codex",
+          primary: { usedPercent: 25, windowDurationMins: 300, resetsAt: 2_000_000_000 },
+          secondary: { usedPercent: 60, windowDurationMins: 10_080, resetsAt: 2_000_500_000 },
+          planType: "plus",
+        },
+      };
+    }
+    if (method === "model/list") {
+      return {
+        data: [
+          {
+            model: "test-model",
+            defaultReasoningEffort: "medium",
+            supportedReasoningEfforts: [
+              { reasoningEffort: "medium", description: "Balanced" },
+              { reasoningEffort: "high", description: "Deeper reasoning" },
+            ],
+          },
+        ],
       };
     }
     if (method === "turn/start") {
@@ -60,6 +86,7 @@ class FakeRpc extends EventEmitter implements RpcTransport {
         cwd: "/work/other",
         approvalPolicy: "on-request",
         sandbox: { type: "workspaceWrite" },
+        reasoningEffort: "medium",
       };
     }
     if (method === "thread/read") {
@@ -93,18 +120,25 @@ class FakeRpc extends EventEmitter implements RpcTransport {
 }
 
 describe("CodexProvider", () => {
-  it("starts a thread, sends a turn, then steers the active turn", async () => {
+  it("loads account status, applies a supported effort to the next turn, then steers it", async () => {
     const rpc = new FakeRpc();
     const provider = new CodexProvider({ cwd: "/work/repo", rpc });
     const events: unknown[] = [];
     provider.on("event", (event) => events.push(event));
 
     await provider.start();
+    await provider.refreshStatus();
+    expect(() => provider.setReasoningEffort("impossible")).toThrow(
+      "impossible is not supported by test-model",
+    );
+    provider.setReasoningEffort("high");
     await provider.syncThread();
     await provider.send("Implement the parser");
     await provider.send("Focus on the failing test first");
 
-    expect(rpc.request.mock.calls.map(([method]) => method)).toEqual([
+    expect(rpc.request.mock.calls.map(([method]) => method).filter((method) =>
+      ["initialize", "thread/start", "turn/start", "turn/steer"].includes(method),
+    )).toEqual([
       "initialize",
       "thread/start",
       "turn/start",
@@ -117,6 +151,7 @@ describe("CodexProvider", () => {
         threadId: "thread-1",
         cwd: "/work/repo",
         input: [{ type: "text", text: "Implement the parser" }],
+        effort: "high",
       }),
     );
     expect(rpc.request).toHaveBeenCalledWith("turn/steer", {
@@ -124,7 +159,22 @@ describe("CodexProvider", () => {
       expectedTurnId: "turn-1",
       input: [{ type: "text", text: "Focus on the failing test first" }],
     });
-    expect(events).toContainEqual(expect.objectContaining({ type: "session.ready" }));
+    expect(events).toContainEqual(expect.objectContaining({ type: "session.ready", reasoningEffort: "medium" }));
+    expect(events).toContainEqual({
+      type: "rateLimits.updated",
+      rateLimits: expect.objectContaining({
+        planType: "plus",
+        primary: expect.objectContaining({ usedPercent: 25, windowDurationMins: 300 }),
+      }),
+    });
+    expect(events).toContainEqual({
+      type: "effort.options",
+      options: [
+        { value: "medium", description: "Balanced" },
+        { value: "high", description: "Deeper reasoning" },
+      ],
+    });
+    expect(events).toContainEqual({ type: "settings.updated", model: "test-model", reasoningEffort: "high" });
   });
 
   it("surfaces and answers command approvals without changing policy", async () => {

@@ -4,6 +4,8 @@ import type {
   ProviderEvent,
   RawItem,
   RequestId,
+  RateLimits,
+  ReasoningEffortOption,
   TokenUsage,
 } from "../protocol/types.js";
 
@@ -48,6 +50,8 @@ export interface CockpitState {
   cwd: string;
   threadId: string | null;
   model: string;
+  reasoningEffort: string | null;
+  reasoningEffortOptions: ReasoningEffortOption[];
   approvalPolicy: string;
   sandbox: string;
   transport: "shared" | "private" | null;
@@ -63,6 +67,7 @@ export interface CockpitState {
   pendingRequests: PendingRequest[];
   diff: DiffSummary;
   tokenUsage: TokenUsage | null;
+  rateLimits: RateLimits | null;
   warnings: string[];
   workspaceBranch: string;
   workspaceFiles: WorkspaceFile[];
@@ -73,6 +78,8 @@ export const createInitialState = (cwd: string): CockpitState => ({
   cwd,
   threadId: null,
   model: "starting",
+  reasoningEffort: null,
+  reasoningEffortOptions: [],
   approvalPolicy: "loading",
   sandbox: "loading",
   transport: null,
@@ -88,6 +95,7 @@ export const createInitialState = (cwd: string): CockpitState => ({
   pendingRequests: [],
   diff: { raw: "", files: [], additions: 0, deletions: 0 },
   tokenUsage: null,
+  rateLimits: null,
   warnings: [],
   workspaceBranch: "",
   workspaceFiles: [],
@@ -101,6 +109,7 @@ export const reduceEvent = (state: CockpitState, event: ProviderEvent): CockpitS
         ...createInitialState(event.cwd),
         threadId: event.threadId,
         model: event.model,
+        reasoningEffort: event.reasoningEffort,
         approvalPolicy: event.approvalPolicy,
         sandbox: event.sandbox,
         transport: event.transport ?? state.transport,
@@ -224,6 +233,16 @@ export const reduceEvent = (state: CockpitState, event: ProviderEvent): CockpitS
       };
     case "token.updated":
       return { ...state, tokenUsage: event.usage };
+    case "rateLimits.updated":
+      return { ...state, rateLimits: event.rateLimits };
+    case "effort.options":
+      return { ...state, reasoningEffortOptions: event.options };
+    case "settings.updated":
+      return {
+        ...state,
+        model: event.model,
+        reasoningEffort: event.reasoningEffort,
+      };
     case "warning":
     case "error":
     case "transport.closed":

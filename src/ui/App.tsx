@@ -6,6 +6,7 @@ import type {
   AgentThreadSummary,
   PendingRequest,
   ProviderEvent,
+  RateLimitWindow,
   RequestId,
 } from "../protocol/types.js";
 import {
@@ -27,6 +28,13 @@ import {
   unstageWorkspaceFile,
   type WorkspaceDiff,
 } from "../workspace/git.js";
+import {
+  SLASH_COMMANDS,
+  parseSlashCommand,
+  slashCompletion,
+  slashSuggestions,
+  type SlashCommand,
+} from "./commands.js";
 import { parseMouseInput } from "./mouse.js";
 import { terminalTitle, workspaceName } from "./presentation.js";
 import {
@@ -67,8 +75,9 @@ interface DiffState {
   offset: number;
 }
 
-type Focus = "composer" | "fold" | "git" | "chat" | "diff";
+type Focus = "composer" | "fold" | "git" | "chat" | "diff" | "side";
 type ComposerMode = "chat" | "commit";
+type SideView = "help" | "status" | "usage" | "effort";
 
 const BODY_FIRST_CONTENT_Y = 4;
 const GIT_FIRST_FILE_Y = 5;
@@ -96,6 +105,9 @@ export const App = ({ provider, cwd }: AppProps) => {
   const [syncError, setSyncError] = useState<string | null>(null);
   const [gitBusy, setGitBusy] = useState(false);
   const [diff, setDiff] = useState<DiffState | null>(null);
+  const [sideView, setSideView] = useState<SideView | null>(null);
+  const [sideSelected, setSideSelected] = useState(0);
+  const [commandNotice, setCommandNotice] = useState<string | null>(null);
   const stateRef = useRef(state);
   const priorTranscriptBottomStart = useRef(0);
   stateRef.current = state;
@@ -126,6 +138,9 @@ export const App = ({ provider, cwd }: AppProps) => {
     Math.max(0, state.workspaceFiles.length - gitCapacity),
   );
   const diffRows = conversationRows;
+  const commandMatches = useMemo(() => slashSuggestions(input), [input]);
+  const slashActive = composerMode === "chat" && !pending && input.startsWith("/");
+  const visibleSideView = slashActive ? "autocomplete" : sideView;
   const diffLines = useMemo(
     () => buildDiffLines(diff?.value?.text ?? "", Math.max(12, sideWidth - 4)),
     [diff?.value?.text, sideWidth],
@@ -226,6 +241,9 @@ export const App = ({ provider, cwd }: AppProps) => {
     setCollapsed(new Set());
     setSelectedToggle(null);
     setDiff(null);
+    setSideView(null);
+    setSideSelected(0);
+    setCommandNotice(null);
     setFocus("composer");
     setSyncError(null);
   }, [state.threadId]);
@@ -241,6 +259,11 @@ export const App = ({ provider, cwd }: AppProps) => {
   useEffect(() => {
     setGitSelected((selected) => Math.max(0, Math.min(state.workspaceFiles.length - 1, selected)));
   }, [state.workspaceFiles.length]);
+
+  useEffect(() => {
+    const count = slashActive ? commandMatches.length : sideView === "effort" ? state.reasoningEffortOptions.length : 0;
+    setSideSelected((selected) => clamp(selected, 0, Math.max(0, count - 1)));
+  }, [commandMatches.length, sideView, slashActive, state.reasoningEffortOptions.length]);
 
   const reportError = (error: unknown) =>
     setState((current) => reduceEvent(current, { type: "error", message: errorMessage(error) }));
@@ -283,6 +306,10 @@ export const App = ({ provider, cwd }: AppProps) => {
         .finally(() => setGitBusy(false));
       return;
     }
+    if (text.startsWith("/")) {
+      executeSlash(text);
+      return;
+    }
     if (pending?.kind === "userInput") {
       answerQuestion(text);
       return;
@@ -296,6 +323,8 @@ export const App = ({ provider, cwd }: AppProps) => {
   };
 
   const openThreadPicker = () => {
+    setSideView(null);
+    setDiff(null);
     setThreadPicker({ threads: [], selected: 0, loading: true, error: null });
     void provider
       .listThreads()
@@ -408,6 +437,100 @@ export const App = ({ provider, cwd }: AppProps) => {
     );
   };
 
+  const showSideView = (view: SideView) => {
+    setDiff(null);
+    setSideView(view);
+    setSideSelected(
+      view === "effort"
+        ? Math.max(0, state.reasoningEffortOptions.findIndex((option) => option.value === state.reasoningEffort))
+        : 0,
+    );
+    setFocus("side");
+  };
+
+  const setEffort = (effort: string | undefined) => {
+    if (!effort) return;
+    try {
+      provider.setReasoningEffort(effort);
+      setCommandNotice(`Reasoning effort set to ${effort} for the next turn`);
+      showSideView("effort");
+      setSideSelected(Math.max(0, state.reasoningEffortOptions.findIndex((option) => option.value === effort)));
+    } catch (error) {
+      setCommandNotice(errorMessage(error));
+      showSideView("effort");
+    }
+  };
+
+  const refreshCockpitStatus = () => {
+    setCommandNotice("Refreshing thread and account state…");
+    void Promise.all([provider.syncThread(), provider.refreshStatus()])
+      .then(() => setCommandNotice("Thread and account state refreshed"))
+      .catch((error: unknown) => setCommandNotice(errorMessage(error)));
+  };
+
+  const executeSlash = (value: string) => {
+    const parsed = parseSlashCommand(value);
+    if (!parsed) {
+      setCommandNotice(`Unknown command: ${value.trim()}`);
+      showSideView("help");
+      setInput("");
+      setCursor(0);
+      return;
+    }
+    setInput("");
+    setCursor(0);
+    setCommandNotice(null);
+    switch (parsed.name) {
+      case "help":
+        showSideView("help");
+        return;
+      case "status":
+        showSideView("status");
+        void provider.refreshStatus().catch((error: unknown) => setCommandNotice(errorMessage(error)));
+        return;
+      case "usage":
+        showSideView("usage");
+        setCommandNotice("Refreshing account usage…");
+        void provider.refreshStatus()
+          .then(() => setCommandNotice("Account usage refreshed"))
+          .catch((error: unknown) => setCommandNotice(errorMessage(error)));
+        return;
+      case "reasoning":
+        if (parsed.argument) setEffort(parsed.argument.toLowerCase());
+        else showSideView("effort");
+        return;
+      case "threads":
+        setSideView(null);
+        openThreadPicker();
+        return;
+      case "git":
+        if (!wide) {
+          setCommandNotice("The split Git panel needs a terminal at least 78 columns wide");
+          showSideView("help");
+          return;
+        }
+        setSideView(null);
+        setFocus("git");
+        return;
+      case "diff":
+        if (!wide) {
+          setCommandNotice("The split diff panel needs a terminal at least 78 columns wide");
+          showSideView("help");
+          return;
+        }
+        setSideView(null);
+        openDiff(selectedFile);
+        return;
+      case "sync":
+        showSideView("status");
+        refreshCockpitStatus();
+        return;
+      case "quit":
+        provider.close();
+        exit();
+    }
+  };
+
   useInput((typed, key) => {
     const mouse = parseMouseInput(typed);
     if (mouse) {
@@ -423,6 +546,7 @@ export const App = ({ provider, cwd }: AppProps) => {
       if (mouse.action === "wheel") {
         const direction = mouse.wheel === "up" ? -3 : 3;
         if (wide && mouse.x > chatWidth + 1) {
+          if (visibleSideView) return;
           if (diff) scrollDiff(direction);
           else setGitSelected((selected) => clamp(selected + Math.sign(direction), 0, state.workspaceFiles.length - 1));
         } else {
@@ -432,7 +556,9 @@ export const App = ({ provider, cwd }: AppProps) => {
       }
       if (mouse.action === "press" && mouse.button === 0) {
         if (wide && mouse.x > chatWidth + 1) {
-          if (diff) {
+          if (visibleSideView) {
+            setFocus("side");
+          } else if (diff) {
             if (mouse.y <= 3) {
               setDiff(null);
               setFocus("composer");
@@ -511,6 +637,53 @@ export const App = ({ provider, cwd }: AppProps) => {
     if (pending?.kind === "userInput" && /^[1-9]$/.test(typed)) {
       const option = question?.options[Number(typed) - 1];
       if (option) answerQuestion(option.label);
+      return;
+    }
+
+    if (slashActive) {
+      if (key.escape) {
+        setInput("");
+        setCursor(0);
+        setSideView(null);
+        setFocus("composer");
+      } else if (key.upArrow) {
+        setSideSelected((selected) => clamp(selected - 1, 0, commandMatches.length - 1));
+      } else if (key.downArrow) {
+        setSideSelected((selected) => clamp(selected + 1, 0, commandMatches.length - 1));
+      } else if (key.tab) {
+        const command = commandMatches[sideSelected];
+        if (command) {
+          const completion = slashCompletion(command);
+          setInput(completion);
+          setCursor(completion.length);
+        }
+      } else if (key.return) {
+        const command = parseSlashCommand(input) ? input : commandMatches[sideSelected] ? slashCompletion(commandMatches[sideSelected]) : input;
+        executeSlash(command);
+      } else {
+        editInput(typed, key, input, cursor, setInput, setCursor);
+      }
+      return;
+    }
+
+    if (sideView && focus === "side") {
+      if (key.escape || key.leftArrow) {
+        setSideView(null);
+        setFocus("composer");
+      } else if (typed === "/") {
+        setSideView(null);
+        setCommandNotice(null);
+        setInput("/");
+        setCursor(1);
+        setSideSelected(0);
+        setFocus("composer");
+      } else if (sideView === "effort" && key.upArrow) {
+        setSideSelected((selected) => clamp(selected - 1, 0, state.reasoningEffortOptions.length - 1));
+      } else if (sideView === "effort" && key.downArrow) {
+        setSideSelected((selected) => clamp(selected + 1, 0, state.reasoningEffortOptions.length - 1));
+      } else if (sideView === "effort" && key.return) {
+        setEffort(state.reasoningEffortOptions[sideSelected]?.value);
+      }
       return;
     }
 
@@ -596,11 +769,29 @@ export const App = ({ provider, cwd }: AppProps) => {
       ) : (
         <Box flexGrow={1} flexBasis={0} minHeight={0} overflow="hidden" flexDirection="row" gap={wide ? 1 : 0}>
           <Box width={chatWidth} minHeight={0} overflow="hidden">
-            <ConversationPanel transcript={transcript} selectedToggle={selectedToggle} focused={focus === "chat" || focus === "fold"} />
+            {!wide && visibleSideView ? (
+              <SidePanelView
+                view={visibleSideView}
+                state={state}
+                commands={commandMatches}
+                selected={sideSelected}
+                notice={commandNotice}
+              />
+            ) : (
+              <ConversationPanel transcript={transcript} selectedToggle={selectedToggle} focused={focus === "chat" || focus === "fold"} />
+            )}
           </Box>
           {wide ? (
             <Box width={sideWidth} minHeight={0} overflow="hidden">
-              {diff ? (
+              {visibleSideView ? (
+                <SidePanelView
+                  view={visibleSideView}
+                  state={state}
+                  commands={commandMatches}
+                  selected={sideSelected}
+                  notice={commandNotice}
+                />
+              ) : diff ? (
                 <DiffPanel diff={diff} lines={visibleDiffLines} start={diff.offset} total={diffLines.length} focused={focus === "diff"} />
               ) : (
                 <GitPanel
@@ -631,7 +822,7 @@ export const App = ({ provider, cwd }: AppProps) => {
         />
       )}
       <Text dimColor wrap="truncate">
-        {footerText(threadPicker, state, diff, focus)}
+        {footerText(threadPicker, state, diff, focus, visibleSideView)}
       </Text>
     </Box>
   );
@@ -655,21 +846,130 @@ const Header = ({ state, width, syncError }: { state: CockpitState; width: numbe
       : "connecting";
   const value = [
     "AGENT COCKPIT",
+    status,
+    workspaceName(state.cwd),
     "Codex",
     state.model,
-    state.workspaceBranch || workspaceName(state.cwd),
+    `effort ${state.reasoningEffort ?? "—"}`,
+    compactRateLimits(state),
+    state.workspaceBranch || "no branch",
     `${state.workspaceFiles.length} changed`,
     context,
     synced,
-  ].join("  │  ");
+  ].filter(Boolean).join("  │  ");
   return (
     <Box width={width}>
-      <Text bold color="cyan" wrap="truncate">
-        {value}  │  <Text color={running ? "yellow" : state.turnStatus === "connecting" ? "cyan" : "green"}>{status}</Text>
-      </Text>
+      <Text bold color={running ? "yellow" : state.turnStatus === "connecting" ? "cyan" : "green"} wrap="truncate">{value}</Text>
     </Box>
   );
 };
+
+const SidePanelView = ({
+  view,
+  state,
+  commands,
+  selected,
+  notice,
+}: {
+  view: SideView | "autocomplete";
+  state: CockpitState;
+  commands: SlashCommand[];
+  selected: number;
+  notice: string | null;
+}) => {
+  if (view === "autocomplete") return <SlashAutocomplete commands={commands} selected={selected} notice={notice} />;
+  if (view === "help") return <SlashHelp notice={notice} />;
+  if (view === "effort") return <EffortPanel state={state} selected={selected} notice={notice} />;
+  return <StatusPanel state={state} usageOnly={view === "usage"} notice={notice} />;
+};
+
+const SlashAutocomplete = ({ commands, selected, notice }: { commands: SlashCommand[]; selected: number; notice: string | null }) => (
+  <Panel title="SLASH COMMANDS · autocomplete" borderColor="magenta">
+    <Text dimColor>↑/↓ select · Tab complete · Enter run · Esc cancel</Text>
+    {commands.length ? commands.map((command, index) => (
+      <Text key={command.name} bold={index === selected} color={index === selected ? "magenta" : "cyan"} {...(index === selected ? { backgroundColor: "#34203f" } : {})}>
+        {index === selected ? "›" : " "} /{command.name}{command.argument ? ` ${command.argument}` : ""} · {command.description}
+      </Text>
+    )) : <Text color="yellow">No matching cockpit command. Press Enter for help.</Text>}
+    {notice ? <Text color="yellow">{notice}</Text> : null}
+  </Panel>
+);
+
+const SlashHelp = ({ notice }: { notice: string | null }) => (
+  <Panel title="HELP · cockpit slash commands" borderColor="magenta">
+    <Text dimColor>These are native cockpit actions; they are never sent as prompt text.</Text>
+    {SLASH_COMMANDS.map((command) => (
+      <Text key={command.name}><Text bold color="cyan">/{command.name}{command.argument ? ` ${command.argument}` : ""}</Text> · {command.description}</Text>
+    ))}
+    {notice ? <Text color="yellow">{notice}</Text> : null}
+  </Panel>
+);
+
+const StatusPanel = ({ state, usageOnly, notice }: { state: CockpitState; usageOnly: boolean; notice: string | null }) => {
+  const usage = state.tokenUsage;
+  const contextRemaining = usage?.contextWindow
+    ? Math.max(0, usage.contextWindow - usage.used)
+    : null;
+  return (
+    <Panel title={usageOnly ? "USAGE · ChatGPT account" : "STATUS · live Codex session"} borderColor="cyan">
+      {!usageOnly ? (
+        <>
+          <StatusRow label="WORKSPACE" value={state.cwd} />
+          <StatusRow label="MODEL" value={state.model} />
+          <StatusRow label="EFFORT" value={state.reasoningEffort ?? "loading"} />
+          <StatusRow label="TURN" value={state.activeTurnId ? "● running" : "○ idle"} />
+          <StatusRow label="THREAD" value={state.threadId ?? "connecting"} />
+          <StatusRow label="TRANSPORT" value={state.transport === "shared" ? "shared daemon · remote continuity" : state.transport ?? "connecting"} />
+          <StatusRow label="SYNC" value={state.lastSyncedAt ? `updated ${relativeTime(Math.floor(state.lastSyncedAt / 1_000))}` : "waiting for first persisted sync"} />
+          <StatusRow
+            label="CONTEXT"
+            value={usage?.contextWindow
+              ? `${formatCount(contextRemaining ?? 0)} remaining · ${formatCount(usage.used)} used / ${formatCount(usage.contextWindow)}`
+              : "waiting for token usage"}
+          />
+        </>
+      ) : null}
+      <Text bold color="magenta">ACCOUNT USAGE REMAINING</Text>
+      <RateLimitRow label="PRIMARY" window={state.rateLimits?.primary ?? null} />
+      <RateLimitRow label="SECONDARY" window={state.rateLimits?.secondary ?? null} />
+      {state.rateLimits?.planType ? <StatusRow label="PLAN" value={state.rateLimits.planType} /> : null}
+      {!state.rateLimits ? <Text dimColor>Usage is unavailable until Codex returns an authenticated account snapshot.</Text> : null}
+      {notice ? <Text color="yellow">{notice}</Text> : null}
+      <Text dimColor>Use /reasoning to change effort · /sync to refresh now · Esc to close</Text>
+    </Panel>
+  );
+};
+
+const StatusRow = ({ label, value }: { label: string; value: string }) => (
+  <Text><Text bold color="blue">{label}</Text> · {value}</Text>
+);
+
+const RateLimitRow = ({ label, window }: { label: string; window: RateLimitWindow | null }) => (
+  <Text color={window && rateRemaining(window) <= 20 ? "yellow" : "green"}>
+    <Text bold color="blue">{label}</Text> · {window ? `${rateWindowName(window)} · ${rateRemaining(window)}% remaining${window.resetsAt ? ` · resets ${formatReset(window.resetsAt)}` : ""}` : "unavailable"}
+  </Text>
+);
+
+const EffortPanel = ({ state, selected, notice }: { state: CockpitState; selected: number; notice: string | null }) => (
+  <Panel title="REASONING EFFORT · next turn" borderColor="magenta">
+    <Text>Current: <Text bold color="magenta">{state.reasoningEffort ?? "loading"}</Text></Text>
+    <Text dimColor>↑/↓ select · Enter apply · or /reasoning high · Esc close</Text>
+    {state.reasoningEffortOptions.length ? state.reasoningEffortOptions.map((option, index) => {
+      const active = option.value === state.reasoningEffort;
+      const highlighted = index === selected;
+      return (
+        <Box key={option.value} flexDirection="column" minHeight={2}>
+          <Text bold={highlighted} color={highlighted ? "magenta" : active ? "green" : "cyan"} {...(highlighted ? { backgroundColor: "#34203f" } : {})}>
+            {highlighted ? "›" : " "} {option.value}{active ? " · current" : ""}
+          </Text>
+          <Text dimColor>  {option.description || "Supported by the current model"}</Text>
+        </Box>
+      );
+    }) : <Text color="yellow">Waiting for the model's supported effort levels…</Text>}
+    {state.activeTurnId ? <Text color="yellow">The active turn keeps its existing effort; this applies when the next turn starts.</Text> : null}
+    {notice ? <Text color="yellow">{notice}</Text> : null}
+  </Panel>
+);
 
 export const ConversationPanel = ({
   transcript,
@@ -822,10 +1122,11 @@ const PromptArea = ({ state, pending, question, questionIndex, questionCount, in
     );
   }
   const committing = mode === "commit";
+  const commanding = !committing && input.startsWith("/");
   return (
-    <Box borderStyle="round" borderColor={committing ? "yellow" : state.activeTurnId ? "cyan" : "gray"} paddingX={1} width={width}>
-      <Text bold color={committing ? "yellow" : state.threadId ? "green" : "yellow"}>
-        {committing ? "commit" : state.activeTurnId ? "steer" : "prompt"} ›{" "}
+    <Box borderStyle="round" borderColor={committing ? "yellow" : commanding ? "magenta" : state.activeTurnId ? "cyan" : "gray"} paddingX={1} width={width}>
+      <Text bold color={committing ? "yellow" : commanding ? "magenta" : state.threadId ? "green" : "yellow"}>
+        {committing ? "commit" : commanding ? "command" : state.activeTurnId ? "steer" : "prompt"} ›{" "}
       </Text>
       <Text>{renderInput(input, cursor, false)}</Text>
       {!state.threadId ? <Text dimColor> connecting…</Text> : null}
@@ -933,12 +1234,44 @@ const footerText = (
   state: CockpitState,
   diff: DiffState | null,
   focus: Focus,
+  sideView: SideView | "autocomplete" | null,
 ): string => {
   if (picker) return "↑/↓ select · Enter resume · 1–9 quick select · Esc close";
+  if (sideView === "autocomplete") return "↑/↓ command · Tab autocomplete · Enter run · Esc cancel";
+  if (sideView === "effort") return "↑/↓ effort · Enter apply for next turn · / opens commands · Esc close";
+  if (sideView) return "/ opens commands · Esc close panel";
   if (diff) return `← chat / → diff · ↑/↓ scroll ${focus} · PgUp/PgDn page · Esc/q close diff`;
   if (focus === "git") return "↑/↓ select · Enter diff · s stage toggle · a stage all · u unstage all · c commit · Esc chat";
-  return `${state.activeTurnId ? "Esc/Ctrl-C interrupt" : "Ctrl-C exit"} · Enter ${state.activeTurnId ? "steer" : "send"} · wheel/↑↓ scroll · Tab folds · Ctrl-G git · Ctrl-T threads`;
+  return `${state.activeTurnId ? "Esc/Ctrl-C interrupt" : "Ctrl-C exit"} · Enter ${state.activeTurnId ? "steer" : "send"} · / commands · wheel/↑↓ scroll · Tab folds · Ctrl-G git · Ctrl-T threads`;
 };
+
+const compactRateLimits = (state: CockpitState): string => {
+  const windows = [state.rateLimits?.primary, state.rateLimits?.secondary].filter(
+    (window): window is RateLimitWindow => Boolean(window),
+  );
+  return windows.map((window) => `${rateWindowName(window)} ${rateRemaining(window)}% left`).join(" · ");
+};
+
+const rateRemaining = (window: RateLimitWindow): number =>
+  Math.max(0, Math.min(100, Math.round(100 - window.usedPercent)));
+
+const rateWindowName = (window: RateLimitWindow): string => {
+  const minutes = window.windowDurationMins;
+  if (!minutes) return "window";
+  if (minutes % 1_440 === 0) return `${minutes / 1_440}d`;
+  if (minutes % 60 === 0) return `${minutes / 60}h`;
+  return `${minutes}m`;
+};
+
+const formatReset = (timestampSeconds: number): string =>
+  new Date(timestampSeconds * 1_000).toLocaleString(undefined, {
+    month: "short",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+  });
+
+const formatCount = (value: number): string => new Intl.NumberFormat().format(value);
 
 const clamp = (value: number, minimum: number, maximum: number): number =>
   Math.max(minimum, Math.min(Math.max(minimum, maximum), value));

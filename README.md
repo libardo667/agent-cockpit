@@ -16,6 +16,11 @@ By default the client uses a compatible shared Codex App Server daemon when one 
 Keys:
 
 - `Enter`: send a prompt or steer the active turn
+- `/`: open command autocomplete; use `Up` / `Down`, `Tab` to complete, and `Enter` to run
+- `/status`: show the live model, effort, context, transport, sync, and account-usage state
+- `/usage`: refresh and show the primary and secondary ChatGPT usage windows with remaining percentages and reset times
+- `/reasoning`: choose from the current model's supported effort levels; `/reasoning high` applies one directly to the next turn
+- `/help`: list every command the cockpit actually implements
 - `Esc` or `Ctrl-C` while working: interrupt the turn
 - `Ctrl-C` while idle: exit
 - `Ctrl-T`: browse and resume recent Codex threads across workspaces
@@ -29,5 +34,9 @@ Keys:
 - Agent question: number to choose an option, or type an answer and press `Enter`
 
 The terminal tab title follows the selected workspace and shows whether its turn is running or idle.
+
+The header always shows the current reasoning effort and compact account-usage percentages when the authenticated Codex App Server supplies them. Effort changes made while a turn is running apply to the next turn; the in-flight turn keeps the value with which it started.
+
+Slash autocomplete is owned by this client, as it is in the Codex CLI. The cockpit deliberately advertises only actions it can execute: `/help`, `/status`, `/usage`, `/reasoning` (alias `/effort`), `/threads`, `/git`, `/diff`, `/sync`, and `/quit`.
 
 Current boundary: Codex is the implemented provider. Claude Code support is represented by the provider interface but does not yet have a transport adapter.

@@ -81,6 +81,25 @@ export interface TokenUsage {
   contextWindow: number | null;
 }
 
+export interface RateLimitWindow {
+  usedPercent: number;
+  windowDurationMins: number | null;
+  resetsAt: number | null;
+}
+
+export interface RateLimits {
+  limitId: string | null;
+  limitName: string | null;
+  primary: RateLimitWindow | null;
+  secondary: RateLimitWindow | null;
+  planType: string | null;
+}
+
+export interface ReasoningEffortOption {
+  value: string;
+  description: string;
+}
+
 export type ProviderEvent =
   | {
       type: "session.ready";
@@ -89,6 +108,7 @@ export type ProviderEvent =
       cwd: string;
       approvalPolicy: string;
       sandbox: string;
+      reasoningEffort: string | null;
       transport?: "shared" | "private";
     }
   | { type: "history.loaded"; items: RawItem[] }
@@ -113,6 +133,9 @@ export type ProviderEvent =
   | { type: "request.received"; request: PendingRequest }
   | { type: "request.resolved"; requestId: RequestId }
   | { type: "token.updated"; usage: TokenUsage }
+  | { type: "rateLimits.updated"; rateLimits: RateLimits }
+  | { type: "effort.options"; options: ReasoningEffortOption[] }
+  | { type: "settings.updated"; model: string; reasoningEffort: string | null }
   | { type: "warning"; message: string }
   | { type: "error"; message: string }
   | { type: "transport.closed"; message: string };
@@ -124,6 +147,8 @@ export interface AgentProvider extends EventEmitter {
   listThreads(): Promise<AgentThreadSummary[]>;
   resumeThread(threadId: string): Promise<void>;
   syncThread(): Promise<void>;
+  refreshStatus(): Promise<void>;
+  setReasoningEffort(effort: string): void;
   resolveRequest(id: RequestId, decision: unknown): void;
   close(): void;
 }

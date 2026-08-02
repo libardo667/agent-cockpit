@@ -12,6 +12,8 @@ import type {
   PendingRequest,
   PlanStep,
   ProviderEvent,
+  RateLimits,
+  ReasoningEffortOption,
   RawItem,
   RequestId,
   RpcNotification,
@@ -40,6 +42,9 @@ export class CodexProvider extends EventEmitter implements AgentProvider {
   #threadId: string | null = null;
   #activeTurnId: string | null = null;
   #cwd: string;
+  #model = "default";
+  #reasoningEffort: string | null = null;
+  #reasoningEffortOptions: ReasoningEffortOption[] = [];
   #transportKind: "shared" | "private" = "private";
   #started = false;
   #syncing = false;
@@ -83,6 +88,7 @@ export class CodexProvider extends EventEmitter implements AgentProvider {
     if (this.#options.model) startParams.model = this.#options.model;
     const response = asRecord(await rpc.request("thread/start", startParams));
     this.#adoptThread(response, false);
+    void this.refreshStatus();
   }
 
   async send(text: string): Promise<void> {
@@ -102,6 +108,7 @@ export class CodexProvider extends EventEmitter implements AgentProvider {
         threadId: this.#threadId,
         cwd: this.#cwd,
         input,
+        ...(this.#reasoningEffort ? { effort: this.#reasoningEffort } : {}),
       }),
     );
     const turn = asRecord(response.turn);
@@ -158,6 +165,7 @@ export class CodexProvider extends EventEmitter implements AgentProvider {
       await rpc.request("thread/unsubscribe", { threadId: priorThreadId }).catch(() => undefined);
     }
     this.#adoptThread(response, true);
+    void this.refreshStatus();
 
     const thread = asRecord(response.thread);
     const turns = Array.isArray(thread.turns) ? thread.turns.map(asRecord) : [];
@@ -198,6 +206,35 @@ export class CodexProvider extends EventEmitter implements AgentProvider {
     } finally {
       this.#syncing = false;
     }
+  }
+
+  async refreshStatus(): Promise<void> {
+    const rpc = this.#requireRpc();
+    await Promise.all([
+      rpc
+        .request("account/rateLimits/read", {})
+        .then((response) => this.#emitRateLimits(asRecord(response)))
+        .catch(() => undefined),
+      rpc
+        .request("model/list", { limit: 100, includeHidden: true })
+        .then((response) => this.#emitEffortOptions(asRecord(response)))
+        .catch(() => undefined),
+    ]);
+  }
+
+  setReasoningEffort(effort: string): void {
+    if (!this.#reasoningEffortOptions.length) {
+      throw new Error("Reasoning effort choices are not available yet; run /sync and try again");
+    }
+    if (!this.#reasoningEffortOptions.some((option) => option.value === effort)) {
+      throw new Error(`${effort} is not supported by ${this.#model}`);
+    }
+    this.#reasoningEffort = effort;
+    this.#emit({
+      type: "settings.updated",
+      model: this.#model,
+      reasoningEffort: this.#reasoningEffort,
+    });
   }
 
   resolveRequest(id: RequestId, decision: unknown): void {
@@ -352,6 +389,27 @@ export class CodexProvider extends EventEmitter implements AgentProvider {
         });
         return;
       }
+      case "thread/settings/updated": {
+        const settings = asRecord(params.threadSettings);
+        const priorModel = this.#model;
+        this.#model = String(settings.model ?? this.#model);
+        if (Object.hasOwn(settings, "effort")) {
+          this.#reasoningEffort = typeof settings.effort === "string" ? settings.effort : null;
+        }
+        this.#emit({
+          type: "settings.updated",
+          model: this.#model,
+          reasoningEffort: this.#reasoningEffort,
+        });
+        if (this.#model !== priorModel) void this.refreshStatus();
+        return;
+      }
+      case "account/rateLimits/updated":
+        void this.#requireRpc()
+          .request("account/rateLimits/read", {})
+          .then((response) => this.#emitRateLimits(asRecord(response)))
+          .catch(() => undefined);
+        return;
       case "serverRequest/resolved":
         if (typeof params.requestId === "number" || typeof params.requestId === "string") {
           this.#requests.delete(params.requestId);
@@ -405,15 +463,50 @@ export class CodexProvider extends EventEmitter implements AgentProvider {
     this.#cwd = String(response.cwd ?? thread.cwd ?? this.#cwd);
     this.#activeTurnId = null;
     this.#hasPersistedThread = persisted;
+    this.#model = String(response.model ?? this.#options.model ?? "default");
+    this.#reasoningEffort =
+      typeof response.reasoningEffort === "string" ? response.reasoningEffort : null;
     this.#emit({
       type: "session.ready",
       threadId: this.#threadId,
-      model: String(response.model ?? this.#options.model ?? "default"),
+      model: this.#model,
       cwd: this.#cwd,
       approvalPolicy: String(response.approvalPolicy ?? "default"),
       sandbox: sandboxName(response.sandbox),
+      reasoningEffort: this.#reasoningEffort,
       transport: this.#transportKind,
     });
+  }
+
+  #emitRateLimits(response: Record<string, unknown>): void {
+    const value = rateLimitsFrom(response.rateLimits);
+    if (value) this.#emit({ type: "rateLimits.updated", rateLimits: value });
+  }
+
+  #emitEffortOptions(response: Record<string, unknown>): void {
+    const models = Array.isArray(response.data) ? response.data.map(asRecord) : [];
+    const model = models.find(
+      (entry) => String(entry.model ?? entry.id ?? "") === this.#model,
+    );
+    const rawOptions = model && Array.isArray(model.supportedReasoningEfforts)
+      ? model.supportedReasoningEfforts
+      : [];
+    this.#reasoningEffortOptions = rawOptions.map((entry) => {
+      const option = asRecord(entry);
+      return {
+        value: String(option.reasoningEffort),
+        description: String(option.description ?? ""),
+      };
+    });
+    if (!this.#reasoningEffort && typeof model?.defaultReasoningEffort === "string") {
+      this.#reasoningEffort = model.defaultReasoningEffort;
+      this.#emit({
+        type: "settings.updated",
+        model: this.#model,
+        reasoningEffort: this.#reasoningEffort,
+      });
+    }
+    this.#emit({ type: "effort.options", options: this.#reasoningEffortOptions });
   }
 
   #emit(event: ProviderEvent): void {
@@ -442,7 +535,31 @@ const isThreadEvent = (method: string): boolean =>
   method.startsWith("turn/") ||
   method.startsWith("item/") ||
   method.startsWith("thread/tokenUsage/") ||
+  method === "thread/settings/updated" ||
   method === "serverRequest/resolved";
+
+const rateLimitsFrom = (value: unknown): RateLimits | null => {
+  const rateLimits = asRecord(value);
+  if (!Object.keys(rateLimits).length) return null;
+  return {
+    limitId: typeof rateLimits.limitId === "string" ? rateLimits.limitId : null,
+    limitName: typeof rateLimits.limitName === "string" ? rateLimits.limitName : null,
+    primary: rateLimitWindow(rateLimits.primary),
+    secondary: rateLimitWindow(rateLimits.secondary),
+    planType: typeof rateLimits.planType === "string" ? rateLimits.planType : null,
+  };
+};
+
+const rateLimitWindow = (value: unknown): RateLimits["primary"] => {
+  const window = asRecord(value);
+  if (typeof window.usedPercent !== "number") return null;
+  return {
+    usedPercent: window.usedPercent,
+    windowDurationMins:
+      typeof window.windowDurationMins === "number" ? window.windowDurationMins : null,
+    resetsAt: typeof window.resetsAt === "number" ? window.resetsAt : null,
+  };
+};
 
 const sandboxName = (sandbox: unknown): string => {
   const value = asRecord(sandbox);
