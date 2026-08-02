@@ -85,15 +85,16 @@ export const reduceEvent = (state: CockpitState, event: ProviderEvent): CockpitS
   switch (event.type) {
     case "session.ready":
       return {
-        ...state,
+        ...createInitialState(event.cwd),
         threadId: event.threadId,
         model: event.model,
-        cwd: event.cwd,
         approvalPolicy: event.approvalPolicy,
         sandbox: event.sandbox,
-        transport: event.transport ?? null,
+        transport: event.transport ?? state.transport,
         turnStatus: "idle",
       };
+    case "history.loaded":
+      return loadHistory(state, event.items);
     case "turn.started":
       return { ...state, activeTurnId: event.turnId, turnStatus: "inProgress", reasoning: "" };
     case "turn.completed":
@@ -214,6 +215,33 @@ const applyItem = (state: CockpitState, item: RawItem, completed: boolean): Cock
     : [...state.activities, merged];
   return { ...state, activities: activities.slice(-100) };
 };
+
+const loadHistory = (state: CockpitState, items: RawItem[]): CockpitState => {
+  let next: CockpitState = { ...state, messages: [], activities: [], reasoning: "" };
+  for (const item of items) {
+    if (item.type === "userMessage") {
+      const text = userInputText(item.content);
+      if (text) next = { ...next, messages: [...next.messages, message(item.id, "user", text)] };
+      continue;
+    }
+    next = applyItem(next, item, true);
+  }
+  return next;
+};
+
+const userInputText = (content: unknown[] | undefined): string =>
+  (content ?? [])
+    .map((entry) => {
+      if (typeof entry !== "object" || entry === null) return "";
+      const input = entry as Record<string, unknown>;
+      if (input.type === "text") return String(input.text ?? "");
+      if (input.type === "image" || input.type === "localImage") return "[image]";
+      if (input.type === "audio" || input.type === "localAudio") return "[audio]";
+      if (input.type === "skill") return `[skill: ${String(input.name ?? "unknown")}]`;
+      return "";
+    })
+    .filter(Boolean)
+    .join("\n");
 
 const activityFromItem = (item: RawItem, completed: boolean): Activity => {
   const status = item.status ?? (completed ? "completed" : "inProgress");

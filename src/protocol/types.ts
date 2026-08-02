@@ -44,11 +44,21 @@ export interface RawItem {
   tool?: string;
   query?: string;
   summary?: string[];
-  content?: string[];
+  content?: unknown[];
   senderThreadId?: string;
   receiverThreadId?: string;
   newThreadId?: string;
   [key: string]: unknown;
+}
+
+export interface AgentThreadSummary {
+  id: string;
+  name: string | null;
+  preview: string;
+  cwd: string;
+  updatedAt: number;
+  status: string;
+  isPinned: boolean;
 }
 
 export type PendingRequestKind =
@@ -80,6 +90,7 @@ export type ProviderEvent =
       sandbox: string;
       transport?: "shared" | "private";
     }
+  | { type: "history.loaded"; items: RawItem[] }
   | { type: "turn.started"; turnId: string }
   | { type: "turn.completed"; turnId: string; status: string; error?: string }
   | { type: "plan.updated"; steps: PlanStep[]; explanation?: string }
@@ -100,6 +111,8 @@ export interface AgentProvider extends EventEmitter {
   start(): Promise<void>;
   send(text: string): Promise<void>;
   interrupt(): Promise<void>;
+  listThreads(): Promise<AgentThreadSummary[]>;
+  resumeThread(threadId: string): Promise<void>;
   resolveRequest(id: RequestId, decision: unknown): void;
   close(): void;
 }

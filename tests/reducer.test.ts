@@ -114,4 +114,40 @@ describe("cockpit state reducer", () => {
       expect.objectContaining({ id: "edit-1", kind: "file", status: "completed" }),
     ]);
   });
+
+  it("replaces the prior session with resumed user and agent history", () => {
+    let state = createInitialState("/work/first");
+    state = reduceEvent(state, {
+      type: "message.delta",
+      itemId: "old-agent",
+      delta: "Old session",
+    });
+    state = reduceEvent(state, {
+      type: "session.ready",
+      threadId: "thread-2",
+      model: "test-model",
+      cwd: "/work/other",
+      approvalPolicy: "on-request",
+      sandbox: "workspaceWrite",
+      transport: "shared",
+    });
+    state = reduceEvent(state, {
+      type: "history.loaded",
+      items: [
+        {
+          id: "user-2",
+          type: "userMessage",
+          content: [{ type: "text", text: "The complete user message" }],
+        },
+        { id: "agent-2", type: "agentMessage", text: "The complete response" },
+      ],
+    });
+
+    expect(state.cwd).toBe("/work/other");
+    expect(state.transport).toBe("shared");
+    expect(state.messages).toEqual([
+      { id: "user-2", role: "user", text: "The complete user message" },
+      { id: "agent-2", role: "assistant", text: "The complete response" },
+    ]);
+  });
 });

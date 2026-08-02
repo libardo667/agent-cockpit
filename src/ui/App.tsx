@@ -3,6 +3,7 @@ import { Box, Text, useApp, useInput, useStdout } from "ink";
 
 import type {
   AgentProvider,
+  AgentThreadSummary,
   PendingRequest,
   ProviderEvent,
   RequestId,
@@ -17,6 +18,13 @@ import {
   type CockpitState,
 } from "../state/reducer.js";
 import { readWorkspaceSnapshot } from "../workspace/git.js";
+import { terminalTitle, workspaceName } from "./presentation.js";
+import {
+  buildTranscriptLines,
+  transcriptViewport,
+  type TranscriptLine,
+  type TranscriptViewport,
+} from "./transcript.js";
 
 interface AppProps {
   provider: AgentProvider;
@@ -29,6 +37,13 @@ interface Question {
   question: string;
   isSecret: boolean;
   options: Array<{ label: string; description: string }>;
+}
+
+interface ThreadPickerState {
+  threads: AgentThreadSummary[];
+  selected: number;
+  loading: boolean;
+  error: string | null;
 }
 
 export const App = ({ provider, cwd }: AppProps) => {
@@ -45,12 +60,24 @@ export const App = ({ provider, cwd }: AppProps) => {
   const [questionAnswers, setQuestionAnswers] = useState<Record<string, { answers: string[] }>>(
     {},
   );
+  const [transcriptOffset, setTranscriptOffset] = useState(0);
+  const [threadPicker, setThreadPicker] = useState<ThreadPickerState | null>(null);
   const stateRef = useRef(state);
+  const priorTranscriptPages = useRef(0);
   stateRef.current = state;
 
   const pending = state.pendingRequests[0] ?? null;
   const questions = useMemo(() => questionsFrom(pending), [pending]);
   const question = questions[questionIndex] ?? null;
+  const wide = size.width >= 108;
+  const displayHeight = Math.max(12, size.height);
+  const centerWidth = Math.max(20, wide ? size.width - 64 : size.width - 2);
+  const conversationRows = Math.max(4, Math.floor((displayHeight - 5) * 0.58) - 3);
+  const transcriptLines = useMemo(
+    () => buildTranscriptLines(state.messages, Math.max(16, centerWidth - 4)),
+    [centerWidth, state.messages],
+  );
+  const transcript = transcriptViewport(transcriptLines, conversationRows, transcriptOffset);
 
   useEffect(() => {
     const resize = () => setSize({ width: stdout.columns ?? 120, height: stdout.rows ?? 40 });
@@ -59,6 +86,17 @@ export const App = ({ provider, cwd }: AppProps) => {
       stdout.off("resize", resize);
     };
   }, [stdout]);
+
+  useEffect(() => {
+    stdout.write(`\u001B]0;${terminalTitle(state.cwd, state.turnStatus)}\u0007`);
+  }, [state.cwd, state.turnStatus, stdout]);
+
+  useEffect(
+    () => () => {
+      stdout.write("\u001B]0;Agent Cockpit\u0007");
+    },
+    [stdout],
+  );
 
   useEffect(() => {
     const onEvent = (event: ProviderEvent) => setState((current) => reduceEvent(current, event));
@@ -77,8 +115,9 @@ export const App = ({ provider, cwd }: AppProps) => {
   useEffect(() => {
     let active = true;
     const refresh = async () => {
-      const snapshot = await readWorkspaceSnapshot(stateRef.current.cwd);
-      if (active) {
+      const snapshotCwd = stateRef.current.cwd;
+      const snapshot = await readWorkspaceSnapshot(snapshotCwd);
+      if (active && stateRef.current.cwd === snapshotCwd) {
         setState((current) => applyWorkspaceSnapshot(current, snapshot.branch, snapshot.files));
       }
     };
@@ -96,6 +135,20 @@ export const App = ({ provider, cwd }: AppProps) => {
     setInput("");
     setCursor(0);
   }, [pending?.id]);
+
+  useEffect(() => {
+    setTranscriptOffset(0);
+    setInput("");
+    setCursor(0);
+  }, [state.threadId]);
+
+  useEffect(() => {
+    const growth = transcript.pages - priorTranscriptPages.current;
+    if (growth > 0 && transcriptOffset > 0) {
+      setTranscriptOffset((offset) => offset + growth);
+    }
+    priorTranscriptPages.current = transcript.pages;
+  }, [transcript.pages, transcriptOffset]);
 
   const reportError = (error: unknown) =>
     setState((current) => reduceEvent(current, { type: "error", message: errorMessage(error) }));
@@ -137,7 +190,72 @@ export const App = ({ provider, cwd }: AppProps) => {
     void provider.send(text).catch(reportError);
   };
 
+  const openThreadPicker = () => {
+    setThreadPicker({ threads: [], selected: 0, loading: true, error: null });
+    void provider
+      .listThreads()
+      .then((threads) => setThreadPicker({ threads, selected: 0, loading: false, error: null }))
+      .catch((error: unknown) =>
+        setThreadPicker({ threads: [], selected: 0, loading: false, error: errorMessage(error) }),
+      );
+  };
+
+  const switchThread = (thread: AgentThreadSummary | undefined) => {
+    if (!thread) return;
+    if (thread.id === state.threadId) {
+      setThreadPicker(null);
+      return;
+    }
+    if (state.activeTurnId) {
+      setThreadPicker((current) =>
+        current
+          ? { ...current, error: "Interrupt the active turn before switching threads" }
+          : current,
+      );
+      return;
+    }
+    setThreadPicker((current) => (current ? { ...current, loading: true, error: null } : current));
+    void provider
+      .resumeThread(thread.id)
+      .then(() => {
+        setTranscriptOffset(0);
+        setThreadPicker(null);
+      })
+      .catch((error: unknown) =>
+        setThreadPicker((current) =>
+          current ? { ...current, loading: false, error: errorMessage(error) } : current,
+        ),
+      );
+  };
+
   useInput((typed, key) => {
+    if (threadPicker) {
+      if (key.escape || (key.ctrl && typed === "c")) {
+        setThreadPicker(null);
+      } else if (!threadPicker.loading && key.upArrow) {
+        setThreadPicker((current) =>
+          current ? { ...current, selected: Math.max(0, current.selected - 1) } : current,
+        );
+      } else if (!threadPicker.loading && key.downArrow) {
+        setThreadPicker((current) =>
+          current
+            ? {
+                ...current,
+                selected: Math.max(0, Math.min(current.threads.length - 1, current.selected + 1)),
+              }
+            : current,
+        );
+      } else if (!threadPicker.loading && key.return) {
+        switchThread(threadPicker.threads[threadPicker.selected]);
+      } else if (!threadPicker.loading && /^[1-9]$/.test(typed)) {
+        switchThread(threadPicker.threads[Number(typed) - 1]);
+      }
+      return;
+    }
+    if (key.ctrl && typed === "t") {
+      openThreadPicker();
+      return;
+    }
     if (key.ctrl && typed === "c") {
       if (state.activeTurnId) {
         void provider.interrupt().catch(reportError);
@@ -145,6 +263,15 @@ export const App = ({ provider, cwd }: AppProps) => {
         provider.close();
         exit();
       }
+      return;
+    }
+
+    if (key.pageUp) {
+      setTranscriptOffset((offset) => Math.min(transcript.maxOffset, offset + 1));
+      return;
+    }
+    if (key.pageDown) {
+      setTranscriptOffset((offset) => Math.max(0, offset - 1));
       return;
     }
     if (key.escape) {
@@ -191,41 +318,51 @@ export const App = ({ provider, cwd }: AppProps) => {
     }
   });
 
-  const wide = size.width >= 108;
-  const displayHeight = Math.max(20, size.height);
   return (
-    <Box flexDirection="column" width={size.width} height={displayHeight}>
+    <Box flexDirection="column" width={size.width} height={displayHeight} overflow="hidden">
       <Header state={state} width={size.width} />
-      <Box flexGrow={1} flexDirection="row" gap={1}>
-        {wide ? (
-          <Box width={28} flexDirection="column">
-            <PlanPanel state={state} />
-            <ReasoningPanel state={state} />
+      {threadPicker ? (
+        <ThreadPicker
+          picker={threadPicker}
+          currentThreadId={state.threadId}
+          height={Math.max(8, displayHeight - 2)}
+        />
+      ) : (
+        <Box flexGrow={1} flexBasis={0} minHeight={0} overflow="hidden" flexDirection="row" gap={1}>
+          {wide ? (
+            <Box width={28} minHeight={0} overflow="hidden" flexDirection="column">
+              <PlanPanel state={state} />
+              <ReasoningPanel state={state} />
+            </Box>
+          ) : null}
+          <Box flexGrow={1} flexBasis={0} minHeight={0} overflow="hidden" flexDirection="column">
+            <ConversationPanel transcript={transcript} />
+            <ActivityPanel state={state} width={centerWidth} />
           </Box>
-        ) : null}
-        <Box flexGrow={1} flexDirection="column">
-          <ConversationPanel state={state} width={wide ? size.width - 64 : size.width - 2} />
-          <ActivityPanel state={state} width={wide ? size.width - 64 : size.width - 2} />
+          {wide ? (
+            <Box width={33} minHeight={0} overflow="hidden" flexDirection="column">
+              <WorkspacePanel state={state} />
+              <EvidencePanel state={state} />
+            </Box>
+          ) : null}
         </Box>
-        {wide ? (
-          <Box width={33} flexDirection="column">
-            <WorkspacePanel state={state} />
-            <EvidencePanel state={state} />
-          </Box>
-        ) : null}
-      </Box>
-      <PromptArea
-        state={state}
-        pending={pending}
-        question={question}
-        questionIndex={questionIndex}
-        questionCount={questions.length}
-        input={input}
-        cursor={cursor}
-        width={size.width}
-      />
+      )}
+      {threadPicker ? null : (
+        <PromptArea
+          state={state}
+          pending={pending}
+          question={question}
+          questionIndex={questionIndex}
+          questionCount={questions.length}
+          input={input}
+          cursor={cursor}
+          width={size.width}
+        />
+      )}
       <Text dimColor>
-        {state.activeTurnId ? "Esc/Ctrl-C interrupt" : "Ctrl-C exit"} · Enter {state.activeTurnId ? "steer" : "send"}
+        {threadPicker
+          ? "↑/↓ select · Enter resume · 1–9 quick select · Esc close"
+          : `${state.activeTurnId ? "Esc/Ctrl-C interrupt" : "Ctrl-C exit"} · Enter ${state.activeTurnId ? "steer" : "send"} · PgUp/PgDn transcript · Ctrl-T threads`}
       </Text>
     </Box>
   );
@@ -235,22 +372,23 @@ const Header = ({ state, width }: { state: CockpitState; width: number }) => {
   const usage = state.tokenUsage;
   const context =
     usage?.contextWindow && usage.contextWindow > 0
-      ? `${Math.round((usage.used / usage.contextWindow) * 100)}% ctx`
+      ? `${Math.min(100, Math.round((usage.used / usage.contextWindow) * 100))}% ctx`
       : "ctx —";
+  const running = state.turnStatus === "inProgress";
+  const status = running ? "● RUNNING" : state.turnStatus === "connecting" ? "◌ CONNECTING" : "○ IDLE";
   const line = [
     "AGENT COCKPIT",
     "Codex",
     state.model,
-    state.workspaceBranch || leaf(state.cwd),
+    state.workspaceBranch || workspaceName(state.cwd),
     `${state.workspaceFiles.length} changed`,
     context,
     state.transport === "shared" ? "shared daemon" : state.transport === "private" ? "private" : "connecting",
-    state.turnStatus,
   ].join("  │  ");
   return (
     <Box width={width}>
       <Text bold color="cyan" wrap="truncate-end">
-        {line}
+        {line}  │  <Text color={running ? "yellow" : state.turnStatus === "connecting" ? "cyan" : "green"}>{status}</Text>
       </Text>
     </Box>
   );
@@ -278,22 +416,41 @@ const ReasoningPanel = ({ state }: { state: CockpitState }) => (
   </Panel>
 );
 
-const ConversationPanel = ({ state, width }: { state: CockpitState; width: number }) => (
-  <Panel title="CONVERSATION" flexGrow={3}>
-    {state.messages.length ? (
-      state.messages.slice(-6).map((entry) => (
-        <Text key={entry.id} wrap="wrap">
-          <Text bold color={entry.role === "user" ? "green" : "cyan"}>
-            {entry.role === "user" ? "you" : "agent"} ›{" "}
-          </Text>
-          {clipLines(entry.text, Math.max(30, width - 5), 3)}
-        </Text>
-      ))
-    ) : (
-      <Text dimColor>Type a request below to begin.</Text>
-    )}
-  </Panel>
-);
+export const ConversationPanel = ({ transcript }: { transcript: TranscriptViewport }) => {
+  const position = transcript.total ? `page ${transcript.page}/${transcript.pages}` : "empty";
+  const scroll = `${transcript.start > 0 ? "↑ older" : ""}${transcript.start > 0 && transcript.end < transcript.total ? " · " : ""}${transcript.end < transcript.total ? "↓ newer" : ""}`;
+  return (
+    <Panel title={`CONVERSATION ${position}${scroll ? ` · ${scroll}` : ""}`} flexGrow={3}>
+      {transcript.lines.length ? (
+        transcript.lines.map((line) => <TranscriptRow key={line.id} line={line} />)
+      ) : (
+        <Text dimColor>Type a request below to begin.</Text>
+      )}
+    </Panel>
+  );
+};
+
+const TranscriptRow = ({ line }: { line: TranscriptLine }) => {
+  const color = line.role === "user" ? "green" : "cyan";
+  if (line.kind !== "content") {
+    return (
+      <Text bold color={color} wrap="truncate-end">
+        {line.text}
+      </Text>
+    );
+  }
+  return (
+    <Box
+      width="100%"
+      minHeight={1}
+      backgroundColor={line.role === "user" ? "#173126" : "#172638"}
+      overflow="hidden"
+    >
+      <Text color={color}>│ </Text>
+      <Text color="white" wrap="truncate-end">{line.text}</Text>
+    </Box>
+  );
+};
 
 const ActivityPanel = ({ state, width }: { state: CockpitState; width: number }) => (
   <Panel title="ACTIVITY" flexGrow={2}>
@@ -346,12 +503,12 @@ const EvidencePanel = ({ state }: { state: CockpitState }) => {
   return (
     <Panel title="EVIDENCE" flexGrow={1}>
       <Text color={state.workspaceFiles.length ? "yellow" : "green"}>
-        {state.workspaceFiles.length ? "~" : "✓"} {state.workspaceFiles.length} worktree changes observed
+        {state.workspaceFiles.length ? "~" : "✓"} worktree {state.workspaceFiles.length ? `${state.workspaceFiles.length} changed` : "clean"}
       </Text>
-      <Text color={passed ? "green" : "gray"}>✓ {passed} successful commands observed</Text>
-      <Text color={failed ? "red" : "gray"}>! {failed} command failures observed</Text>
+      <Text color={passed ? "green" : "gray"}>✓ commands {passed} passed</Text>
+      <Text color={failed ? "red" : "gray"}>! commands {failed} failed</Text>
       <Text color={state.pendingRequests.length ? "yellow" : "gray"}>
-        ? {state.pendingRequests.length} pending decisions
+        ? decisions {state.pendingRequests.length} pending
       </Text>
       {state.warnings.slice(-2).map((warning, index) => (
         <Text key={`${warning}-${index}`} color="yellow" wrap="truncate-end">
@@ -442,14 +599,66 @@ const Panel = ({
     paddingX={1}
     flexDirection="column"
     flexGrow={flexGrow}
+    flexBasis={0}
+    flexShrink={1}
+    minHeight={0}
     overflow="hidden"
   >
-    <Text bold color="blue">
-      {title}
-    </Text>
+    <Box flexShrink={0}>
+      <Text bold color="blue">
+        {title}
+      </Text>
+    </Box>
     {children}
   </Box>
 );
+
+const ThreadPicker = ({
+  picker,
+  currentThreadId,
+  height,
+}: {
+  picker: ThreadPickerState;
+  currentThreadId: string | null;
+  height: number;
+}) => {
+  const capacity = Math.max(1, Math.floor((height - 4) / 2));
+  const start = Math.min(
+    Math.max(0, picker.selected - capacity + 1),
+    Math.max(0, picker.threads.length - capacity),
+  );
+  const visible = picker.threads.slice(start, start + capacity);
+  return (
+    <Panel title="THREADS · recent across workspaces" flexGrow={1}>
+      {picker.loading ? <Text color="cyan">Loading native Codex threads…</Text> : null}
+      {picker.error ? <Text color="red">{picker.error}</Text> : null}
+      {!picker.loading && !picker.error && !visible.length ? <Text dimColor>No threads found.</Text> : null}
+      {visible.map((thread, visibleIndex) => {
+        const absoluteIndex = start + visibleIndex;
+        const selected = absoluteIndex === picker.selected;
+        const current = thread.id === currentThreadId;
+        const running = thread.status === "active";
+        return (
+          <Box key={thread.id} flexDirection="column" minHeight={2} overflow="hidden">
+            <Text
+              bold={selected}
+              color={selected ? "cyan" : current ? "green" : "white"}
+              {...(selected ? { backgroundColor: "#173149" } : {})}
+              wrap="truncate-end"
+            >
+              {selected ? "›" : " "} {absoluteIndex < 9 ? `${absoluteIndex + 1} ` : "  "}
+              {thread.isPinned ? "◆ " : ""}{workspaceName(thread.cwd)} · {oneLine(thread.name || thread.preview || "Untitled thread")}
+              {current ? " · current" : ""}{running ? " · ● running" : ""}
+            </Text>
+            <Text dimColor wrap="truncate-end">
+                {oneLine(thread.preview || thread.id)} · {relativeTime(thread.updatedAt)}
+            </Text>
+          </Box>
+        );
+      })}
+    </Panel>
+  );
+};
 
 const questionsFrom = (request: PendingRequest | null): Question[] => {
   if (request?.kind !== "userInput") return [];
@@ -494,9 +703,15 @@ const activityColor = (activity: Activity) => {
 };
 const gitColor = (status: string) => (status === "?" || status === "A" ? "green" : status === "D" ? "red" : "yellow");
 const clip = (value: string, length: number) => (value.length > length ? `${value.slice(0, Math.max(0, length - 1))}…` : value);
-const clipLines = (value: string, width: number, lines: number) => clip(value.replaceAll("\n", " ↵ "), width * lines);
 const formatDuration = (milliseconds: number) => (milliseconds < 1_000 ? `${milliseconds}ms` : `${(milliseconds / 1_000).toFixed(1)}s`);
-const leaf = (path: string) => path.split("/").filter(Boolean).at(-1) ?? path;
+const relativeTime = (timestampSeconds: number): string => {
+  const elapsed = Math.max(0, Math.floor(Date.now() / 1_000) - timestampSeconds);
+  if (elapsed < 60) return "now";
+  if (elapsed < 3_600) return `${Math.floor(elapsed / 60)}m ago`;
+  if (elapsed < 86_400) return `${Math.floor(elapsed / 3_600)}h ago`;
+  return `${Math.floor(elapsed / 86_400)}d ago`;
+};
+const oneLine = (value: string): string => value.replaceAll(/\s+/gu, " ").trim();
 const record = (value: unknown): Record<string, unknown> =>
   typeof value === "object" && value !== null ? (value as Record<string, unknown>) : {};
 const errorMessage = (error: unknown) => (error instanceof Error ? error.message : String(error));

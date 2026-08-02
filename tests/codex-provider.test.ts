@@ -21,6 +21,47 @@ class FakeRpc extends EventEmitter implements RpcTransport {
       return { turn: { id: "turn-1", status: "inProgress", items: [] } };
     }
     if (method === "turn/steer") return { turnId: "turn-1" };
+    if (method === "thread/list") {
+      return {
+        data: [
+          {
+            id: "thread-2",
+            name: "Other project",
+            preview: "Continue the parser",
+            cwd: "/work/other",
+            updatedAt: 100,
+            status: { type: "notLoaded" },
+            isPinned: true,
+          },
+        ],
+      };
+    }
+    if (method === "thread/resume") {
+      return {
+        thread: {
+          id: "thread-2",
+          cwd: "/work/other",
+          turns: [
+            {
+              id: "turn-old",
+              status: "completed",
+              items: [
+                {
+                  id: "user-old",
+                  type: "userMessage",
+                  content: [{ type: "text", text: "Continue the parser" }],
+                },
+                { id: "agent-old", type: "agentMessage", text: "I found the issue." },
+              ],
+            },
+          ],
+        },
+        model: "test-model",
+        cwd: "/work/other",
+        approvalPolicy: "on-request",
+        sandbox: { type: "workspaceWrite" },
+      };
+    }
     return {};
   });
   readonly notify = vi.fn();
@@ -117,5 +158,48 @@ describe("CodexProvider", () => {
     expect(rpc.respond).toHaveBeenCalledWith("question-1", {
       answers: { scope: { answers: ["Focused"] } },
     });
+  });
+
+  it("lists native threads and resumes one with its history and workspace", async () => {
+    const rpc = new FakeRpc();
+    const provider = new CodexProvider({ cwd: "/work/repo", rpc });
+    const events: unknown[] = [];
+    provider.on("event", (event) => events.push(event));
+    await provider.start();
+
+    const threads = await provider.listThreads();
+    await provider.resumeThread("thread-2");
+    await provider.send("Keep going");
+
+    expect(threads).toEqual([
+      expect.objectContaining({
+        id: "thread-2",
+        cwd: "/work/other",
+        name: "Other project",
+        status: "notLoaded",
+      }),
+    ]);
+    expect(rpc.request).toHaveBeenCalledWith(
+      "thread/list",
+      expect.objectContaining({ sourceKinds: expect.arrayContaining(["cli", "vscode", "appServer"]) }),
+    );
+    expect(rpc.request).toHaveBeenCalledWith("thread/unsubscribe", { threadId: "thread-1" });
+    expect(rpc.request).toHaveBeenCalledWith("thread/resume", { threadId: "thread-2" });
+    expect(rpc.request).toHaveBeenCalledWith(
+      "turn/start",
+      expect.objectContaining({ threadId: "thread-2", cwd: "/work/other" }),
+    );
+    expect(events).toContainEqual(
+      expect.objectContaining({ type: "session.ready", threadId: "thread-2", cwd: "/work/other" }),
+    );
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        type: "history.loaded",
+        items: expect.arrayContaining([
+          expect.objectContaining({ id: "user-old" }),
+          expect.objectContaining({ id: "agent-old" }),
+        ]),
+      }),
+    );
   });
 });

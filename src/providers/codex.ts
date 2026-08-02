@@ -8,6 +8,7 @@ import {
 } from "../protocol/codex-process.js";
 import type {
   AgentProvider,
+  AgentThreadSummary,
   PendingRequest,
   PlanStep,
   ProviderEvent,
@@ -38,6 +39,7 @@ export class CodexProvider extends EventEmitter implements AgentProvider {
   #process: CodexProcessTransport | null = null;
   #threadId: string | null = null;
   #activeTurnId: string | null = null;
+  #cwd: string;
   #transportKind: "shared" | "private" = "private";
   #started = false;
 
@@ -45,6 +47,7 @@ export class CodexProvider extends EventEmitter implements AgentProvider {
     super();
     this.#options = options;
     this.#rpc = options.rpc ?? null;
+    this.#cwd = options.cwd;
   }
 
   async start(): Promise<void> {
@@ -77,17 +80,7 @@ export class CodexProvider extends EventEmitter implements AgentProvider {
     };
     if (this.#options.model) startParams.model = this.#options.model;
     const response = asRecord(await rpc.request("thread/start", startParams));
-    const thread = asRecord(response.thread);
-    this.#threadId = String(thread.id);
-    this.#emit({
-      type: "session.ready",
-      threadId: this.#threadId,
-      model: String(response.model ?? this.#options.model ?? "default"),
-      cwd: String(response.cwd ?? this.#options.cwd),
-      approvalPolicy: String(response.approvalPolicy ?? "default"),
-      sandbox: sandboxName(response.sandbox),
-      transport: this.#transportKind,
-    });
+    this.#adoptThread(response);
   }
 
   async send(text: string): Promise<void> {
@@ -105,7 +98,7 @@ export class CodexProvider extends EventEmitter implements AgentProvider {
     const response = asRecord(
       await rpc.request("turn/start", {
         threadId: this.#threadId,
-        cwd: this.#options.cwd,
+        cwd: this.#cwd,
         input,
       }),
     );
@@ -122,6 +115,56 @@ export class CodexProvider extends EventEmitter implements AgentProvider {
       threadId: this.#threadId,
       turnId: this.#activeTurnId,
     });
+  }
+
+  async listThreads(): Promise<AgentThreadSummary[]> {
+    const response = asRecord(
+      await this.#requireRpc().request("thread/list", {
+        limit: 40,
+        sortKey: "recency_at",
+        sortDirection: "desc",
+        sourceKinds: ["cli", "vscode", "appServer", "unknown"],
+      }),
+    );
+    const threads = Array.isArray(response.data) ? response.data : [];
+    return threads.map((entry) => {
+      const thread = asRecord(entry);
+      const status = asRecord(thread.status);
+      return {
+        id: String(thread.id),
+        name: typeof thread.name === "string" ? thread.name : null,
+        preview: String(thread.preview ?? ""),
+        cwd: String(thread.cwd ?? ""),
+        updatedAt: Number(thread.updatedAt ?? thread.createdAt ?? 0),
+        status: String(status.type ?? "notLoaded"),
+        isPinned: thread.isPinned === true,
+      };
+    });
+  }
+
+  async resumeThread(threadId: string): Promise<void> {
+    if (this.#activeTurnId) throw new Error("Interrupt the active turn before switching threads");
+    if (threadId === this.#threadId) return;
+    const rpc = this.#requireRpc();
+    const priorThreadId = this.#threadId;
+    const response = asRecord(await rpc.request("thread/resume", { threadId }));
+    if (priorThreadId) {
+      await rpc.request("thread/unsubscribe", { threadId: priorThreadId }).catch(() => undefined);
+    }
+    this.#adoptThread(response);
+
+    const thread = asRecord(response.thread);
+    const turns = Array.isArray(thread.turns) ? thread.turns.map(asRecord) : [];
+    const items = turns.flatMap((turn) =>
+      Array.isArray(turn.items) ? (turn.items as RawItem[]) : [],
+    );
+    this.#emit({ type: "history.loaded", items });
+
+    const activeTurn = turns.findLast((turn) => turn.status === "inProgress");
+    if (activeTurn?.id) {
+      this.#activeTurnId = String(activeTurn.id);
+      this.#emit({ type: "turn.started", turnId: this.#activeTurnId });
+    }
   }
 
   resolveRequest(id: RequestId, decision: unknown): void {
@@ -229,11 +272,11 @@ export class CodexProvider extends EventEmitter implements AgentProvider {
         return;
       case "thread/tokenUsage/updated": {
         const usage = asRecord(params.tokenUsage);
-        const total = asRecord(usage.total);
+        const last = asRecord(usage.last);
         this.#emit({
           type: "token.updated",
           usage: {
-            used: Number(total.totalTokens ?? 0),
+            used: Number(last.totalTokens ?? 0),
             contextWindow:
               typeof usage.modelContextWindow === "number" ? usage.modelContextWindow : null,
           },
@@ -281,6 +324,22 @@ export class CodexProvider extends EventEmitter implements AgentProvider {
   #requireRpc(): RpcTransport {
     if (!this.#rpc) throw new Error("Codex transport is not started");
     return this.#rpc;
+  }
+
+  #adoptThread(response: Record<string, unknown>): void {
+    const thread = asRecord(response.thread);
+    this.#threadId = String(thread.id);
+    this.#cwd = String(response.cwd ?? thread.cwd ?? this.#cwd);
+    this.#activeTurnId = null;
+    this.#emit({
+      type: "session.ready",
+      threadId: this.#threadId,
+      model: String(response.model ?? this.#options.model ?? "default"),
+      cwd: this.#cwd,
+      approvalPolicy: String(response.approvalPolicy ?? "default"),
+      sandbox: sandboxName(response.sandbox),
+      transport: this.#transportKind,
+    });
   }
 
   #emit(event: ProviderEvent): void {
