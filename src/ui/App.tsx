@@ -96,7 +96,7 @@ export const App = ({ provider, cwd }: AppProps) => {
   const [questionIndex, setQuestionIndex] = useState(0);
   const [questionAnswers, setQuestionAnswers] = useState<Record<string, { answers: string[] }>>({});
   const [transcriptOffset, setTranscriptOffset] = useState(0);
-  const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set());
+  const [foldToggles, setFoldToggles] = useState<Set<string>>(() => new Set());
   const [selectedToggle, setSelectedToggle] = useState<string | null>(null);
   const [threadPicker, setThreadPicker] = useState<ThreadPickerState | null>(null);
   const [focus, setFocus] = useState<Focus>("composer");
@@ -125,8 +125,8 @@ export const App = ({ provider, cwd }: AppProps) => {
   const sideWidth = wide ? Math.max(28, availableWidth - chatWidth) : 0;
   const conversationRows = Math.max(4, bodyRows - 3);
   const transcriptLines = useMemo(
-    () => buildTranscriptLines(state, Math.max(20, chatWidth - 4), collapsed),
-    [chatWidth, collapsed, state],
+    () => buildTranscriptLines(state, Math.max(20, chatWidth - 4), foldToggles),
+    [chatWidth, foldToggles, state],
   );
   const transcript = transcriptViewport(transcriptLines, conversationRows, transcriptOffset);
   const toggleKeys = useMemo(() => transcriptToggleKeys(transcriptLines), [transcriptLines]);
@@ -238,7 +238,7 @@ export const App = ({ provider, cwd }: AppProps) => {
     setInput("");
     setCursor(0);
     setComposerMode("chat");
-    setCollapsed(new Set());
+    setFoldToggles(new Set());
     setSelectedToggle(null);
     setDiff(null);
     setSideView(null);
@@ -376,7 +376,7 @@ export const App = ({ provider, cwd }: AppProps) => {
   };
 
   const toggleSection = (key: string) => {
-    setCollapsed((current) => {
+    setFoldToggles((current) => {
       const next = new Set(current);
       if (next.has(key)) next.delete(key);
       else next.add(key);

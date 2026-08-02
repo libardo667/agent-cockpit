@@ -16,7 +16,7 @@ import {
 } from "../src/ui/transcript.js";
 
 describe("cockpit presentation", () => {
-  it("renders chronological turn cards with every layer expanded and reachable", () => {
+  it("renders every turn entry in event order with activity command and output folded by default", () => {
     let state = createInitialState("/work/repo");
     state = reduceEvent(state, {
       type: "history.loaded",
@@ -56,12 +56,6 @@ describe("cockpit presentation", () => {
         { id: "agent-2", turnId: "turn-2", type: "agentMessage", phase: "final_answer", text: "Second answer" },
       ],
     });
-    state = reduceEvent(state, {
-      type: "plan.updated",
-      turnId: "turn-2",
-      steps: [{ step: "Ship the layered view", status: "inProgress" }],
-    });
-
     const lines = buildTranscriptLines(state, 42);
     const visibleIds = new Set<string>();
     const maxOffset = transcriptViewport(lines, 6, Number.MAX_SAFE_INTEGER).maxOffset;
@@ -74,26 +68,103 @@ describe("cockpit presentation", () => {
       "turn-2",
     ]);
     expect(transcriptToggleKeys(lines)).toEqual([
-      "turn-1:prompt",
-      "turn-1:messages",
-      "turn-2:prompt",
-      "turn-2:plan",
-      "turn-2:reasoning",
-      "turn-2:activity",
-      "turn-2:messages",
+      "turn-1:message:user-1",
+      "turn-1:message:agent-1",
+      "turn-2:message:user-2",
+      "turn-2:plan:plan-2",
+      "turn-2:reasoning:reason-2",
+      "turn-2:activity:cmd-2",
+      "turn-2:activity-output:cmd-2",
+      "turn-2:message:agent-2",
     ]);
-    expect(lines.some((line) => line.text.includes("FINAL-MARKER"))).toBe(true);
+    expect(lines.some((line) => line.text.includes("[+] ACTIVITY: COMMAND"))).toBe(true);
+    expect(lines.some((line) => line.text.includes("[+] ACTIVITY: OUTPUT"))).toBe(true);
+    expect(lines.some((line) => line.text.includes("FINAL-MARKER"))).toBe(false);
     expect(lines.some((line) => line.text.includes("Persisted plan text"))).toBe(true);
     expect(lines.some((line) => line.text.includes("…"))).toBe(false);
     expect(visibleIds).toEqual(new Set(lines.map((line) => line.id)));
 
-    const collapsed = buildTranscriptLines(state, 42, new Set(["turn-2:activity"]));
-    expect(collapsed).toEqual(
+    const expandedActivities = buildTranscriptLines(
+      state,
+      42,
+      new Set(["turn-2:activity:cmd-2", "turn-2:activity-output:cmd-2"]),
+    );
+    expect(expandedActivities).toEqual(
       expect.arrayContaining([
-        expect.objectContaining({ toggleKey: "turn-2:activity", text: expect.stringContaining("[+] ACTIVITY") }),
+        expect.objectContaining({ toggleKey: "turn-2:activity:cmd-2", text: expect.stringContaining("[−] ACTIVITY: COMMAND") }),
+        expect.objectContaining({ toggleKey: "turn-2:activity-output:cmd-2", text: expect.stringContaining("[−] ACTIVITY: OUTPUT") }),
       ]),
     );
-    expect(collapsed.some((line) => line.text.includes("FINAL-MARKER"))).toBe(false);
+    expect(expandedActivities.some((line) => line.text.includes("npm test"))).toBe(true);
+    expect(expandedActivities.some((line) => line.text.includes("FINAL-MARKER"))).toBe(true);
+  });
+
+  it("preserves interleaving between user, reasoning, model, plan, activity, output, and final entries", () => {
+    let state = createInitialState("/work/repo");
+    state = reduceEvent(state, { type: "turn.started", turnId: "turn-live" });
+    state = reduceEvent(state, {
+      type: "item.started",
+      turnId: "turn-live",
+      item: {
+        id: "user-live",
+        turnId: "turn-live",
+        type: "userMessage",
+        content: [{ type: "text", text: "Fix the ordering" }],
+      },
+    });
+    state = reduceEvent(state, {
+      type: "reasoning.delta",
+      turnId: "turn-live",
+      itemId: "reason-live",
+      delta: "Inspect chronology",
+    });
+    state = reduceEvent(state, {
+      type: "message.delta",
+      turnId: "turn-live",
+      itemId: "working-live",
+      phase: "commentary",
+      delta: "I found the grouping defect.",
+    });
+    state = reduceEvent(state, {
+      type: "plan.updated",
+      turnId: "turn-live",
+      steps: [{ step: "Replace category grouping", status: "inProgress" }],
+    });
+    state = reduceEvent(state, {
+      type: "item.started",
+      turnId: "turn-live",
+      item: {
+        id: "command-live",
+        turnId: "turn-live",
+        type: "commandExecution",
+        command: "npm test",
+        cwd: "/work/repo",
+        status: "inProgress",
+      },
+    });
+    state = reduceEvent(state, {
+      type: "item.output",
+      turnId: "turn-live",
+      itemId: "command-live",
+      delta: "tests passed",
+    });
+    state = reduceEvent(state, {
+      type: "message.delta",
+      turnId: "turn-live",
+      itemId: "final-live",
+      phase: "final_answer",
+      delta: "Ordering fixed.",
+    });
+
+    expect(transcriptToggleKeys(buildTranscriptLines(state, 52))).toEqual([
+      "turn-live:message:user-live",
+      "turn-live:reasoning:reason-live",
+      "turn-live:message:working-live",
+      "turn-live:turn-plan:turn-live",
+      "turn-live:activity:command-live",
+      "turn-live:activity-output:command-live",
+      "turn-live:message:final-live",
+    ]);
   });
 
   it("preserves message characters while wrapping instead of replacing them with ellipses", () => {

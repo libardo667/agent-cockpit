@@ -305,6 +305,13 @@ describe("cockpit state reducer", () => {
     expect(state.messages.find((message) => message.id === "phone-agent")?.text).toBe(
       "A newer streamed response",
     );
+    expect(state.transcriptEntries.map((entry) => entry.id)).toEqual([
+      "message:older-user",
+      "message:older-agent",
+      "message:phone-user",
+      "message:phone-commentary",
+      "message:phone-agent",
+    ]);
     expect(state.lastSyncedAt).toBe(1234);
   });
 
@@ -338,5 +345,71 @@ describe("cockpit state reducer", () => {
     expect(state.rateLimits?.primary).toEqual(
       expect.objectContaining({ usedPercent: 25, windowDurationMins: 300 }),
     );
+  });
+
+  it("keeps live output between its command and later model response during persisted sync", () => {
+    let state = reduceEvent(createInitialState("/work/repo"), {
+      type: "turn.started",
+      turnId: "turn-live",
+    });
+    state = reduceEvent(state, {
+      type: "item.started",
+      turnId: "turn-live",
+      item: {
+        id: "command-live",
+        type: "commandExecution",
+        command: "npm test",
+        status: "inProgress",
+      },
+    });
+    state = reduceEvent(state, {
+      type: "item.output",
+      turnId: "turn-live",
+      itemId: "command-live",
+      delta: "partial output",
+    });
+    state = reduceEvent(state, {
+      type: "message.delta",
+      turnId: "turn-live",
+      itemId: "working-live",
+      phase: "commentary",
+      delta: "Tests are still running.",
+    });
+    state = reduceEvent(state, {
+      type: "history.synced",
+      items: [
+        {
+          id: "older-user",
+          turnId: "turn-older",
+          type: "userMessage",
+          content: [{ type: "text", text: "Earlier request" }],
+        },
+        {
+          id: "command-live",
+          turnId: "turn-live",
+          type: "commandExecution",
+          command: "npm test",
+          status: "inProgress",
+        },
+        {
+          id: "working-live",
+          turnId: "turn-live",
+          type: "agentMessage",
+          phase: "commentary",
+          status: "inProgress",
+          text: "Tests are still running.",
+        },
+      ],
+      activeTurnId: "turn-live",
+      status: "inProgress",
+      syncedAt: 5_000,
+    });
+
+    expect(state.transcriptEntries.map((entry) => entry.id)).toEqual([
+      "message:older-user",
+      "activity:command-live",
+      "activity-output:command-live",
+      "message:working-live",
+    ]);
   });
 });

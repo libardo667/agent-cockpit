@@ -1,6 +1,6 @@
 # Agent Cockpit
 
-An interactive terminal client for coding agents. The MVP speaks the native Codex App Server protocol and presents each turn as one chronological, layered card alongside an interactive Git workspace.
+An interactive terminal client for coding agents. The MVP speaks the native Codex App Server protocol and presents every user message, model response, plan, reasoning summary, command, and output in observed chronological order alongside an interactive Git workspace.
 
 ```bash
 npm install
@@ -26,7 +26,8 @@ Keys:
 - `Ctrl-T`: browse and resume recent Codex threads across workspaces
 - `Up` / `Down` or mouse wheel: scroll the complete, untruncated transcript
 - `Page Up` / `Page Down`: jump by a transcript viewport; `Home` / `End`: oldest / latest
-- Click a card section header to collapse or expand it; `Tab` selects headers and `Space` toggles
+- Every transcript entry has its own fold. Messages, plans, and reasoning are open by default; activity commands and outputs are folded by default.
+- Click an entry header to collapse or expand it; `Tab` selects headers and `Space` toggles
 - Click a changed file, or press `Ctrl-G` and `Enter`, to open its complete diff
 - Git focus: `s` stage/unstage the selected file, `a` stage all, `u` unstage all, `c` commit
 - Diff view: `Left` / `Right` chooses chat or diff scrolling; `Esc` or `q` closes it

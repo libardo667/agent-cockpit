@@ -1,4 +1,10 @@
-import type { Activity, ChatMessage, CockpitState, TurnPlan } from "../state/reducer.js";
+import type {
+  Activity,
+  ChatMessage,
+  CockpitState,
+  TranscriptEntry,
+  TurnPlan,
+} from "../state/reducer.js";
 
 export type TranscriptTone = "user" | "assistant" | "plan" | "reasoning" | "activity" | "muted";
 
@@ -24,19 +30,17 @@ export interface TranscriptViewport {
 interface TurnCard {
   id: string;
   status: string;
-  messages: ChatMessage[];
-  activities: Activity[];
-  plan: TurnPlan | null;
+  entries: TranscriptEntry[];
 }
 
 export const buildTranscriptLines = (
   state: CockpitState,
   width: number,
-  collapsed: ReadonlySet<string> = new Set(),
+  foldToggles: ReadonlySet<string> = new Set(),
 ): TranscriptLine[] => {
   const cardWidth = Math.max(20, width);
   return turnCards(state).flatMap((card, index) =>
-    cardLines(card, index, cardWidth, collapsed),
+    cardLines(state, card, index, cardWidth, foldToggles),
   );
 };
 
@@ -44,119 +48,115 @@ export const transcriptToggleKeys = (lines: TranscriptLine[]): string[] =>
   lines.flatMap((line) => (line.toggleKey ? [line.toggleKey] : []));
 
 const turnCards = (state: CockpitState): TurnCard[] => {
-  const discovered = [
-    ...state.messages.flatMap((message) => (message.turnId ? [message.turnId] : [])),
-    ...state.activities.flatMap((activity) => (activity.turnId ? [activity.turnId] : [])),
-    ...Object.keys(state.turnPlans),
-  ];
+  const discovered = state.transcriptEntries.flatMap((entry) => entry.turnId ? [entry.turnId] : []);
   const turnIds = unique([...state.turnOrder, ...discovered]);
   const cards = turnIds.map((turnId) => ({
     id: turnId,
     status: turnId === state.activeTurnId ? "running" : "complete",
-    messages: state.messages.filter((message) => message.turnId === turnId),
-    activities: state.activities.filter((activity) => activity.turnId === turnId),
-    plan: state.turnPlans[turnId] ?? null,
+    entries: state.transcriptEntries.filter((entry) => entry.turnId === turnId),
   }));
-  const unassignedMessages = state.messages.filter((message) => !message.turnId);
-  const unassignedActivities = state.activities.filter((activity) => !activity.turnId);
-  if (unassignedMessages.length || unassignedActivities.length) {
+  const unassignedEntries = state.transcriptEntries.filter((entry) => !entry.turnId);
+  if (unassignedEntries.length) {
     cards.push({
       id: "pending-turn",
       status: state.activeTurnId ? "running" : "pending",
-      messages: unassignedMessages,
-      activities: unassignedActivities,
-      plan: state.activeTurnId ? null : state.plan.length
-        ? { steps: state.plan, explanation: state.planExplanation }
-        : null,
+      entries: unassignedEntries,
     });
   }
-  return cards.filter(
-    (card) => card.messages.length || card.activities.length || Boolean(card.plan),
-  );
+  return cards.filter((card) => card.entries.length);
 };
 
 const cardLines = (
+  state: CockpitState,
   card: TurnCard,
   index: number,
   width: number,
-  collapsed: ReadonlySet<string>,
+  foldToggles: ReadonlySet<string>,
 ): TranscriptLine[] => {
   const lines: TranscriptLine[] = [
     line(card, "top", borderTop(`TURN ${index + 1} · ${card.status.toUpperCase()}`, width), "muted"),
   ];
-  const userMessages = card.messages.filter((message) => message.role === "user");
-  const assistantMessages = card.messages.filter((message) => message.role === "assistant");
-  const planItems = card.activities.filter((activity) => activity.kind === "plan");
-  const reasoning = card.activities.filter((activity) => activity.kind === "reasoning");
-  const activity = card.activities.filter(
-    (entry) => entry.kind !== "reasoning" && entry.kind !== "plan",
-  );
-
-  if (userMessages.length) {
-    pushSection(lines, card, "prompt", "YOU", messageText(userMessages), "user", width, collapsed);
-  }
-  if (card.plan || planItems.length) {
-    const completed = card.plan?.steps.filter((step) => step.status === "completed").length ?? 0;
-    const content = [
-      ...(card.plan?.explanation ? [card.plan.explanation, ""] : []),
-      ...(card.plan?.steps.map((step) => `${planGlyph(step.status)} ${step.step}`) ?? []),
-      ...planItems.flatMap((item) => splitLines(item.output || item.detail)),
-    ];
-    pushSection(
-      lines,
-      card,
-      "plan",
-      card.plan ? `PLAN ${completed}/${card.plan.steps.length}` : "PLAN",
-      content,
-      "plan",
-      width,
-      collapsed,
-    );
-  }
-  if (reasoning.length) {
-    pushSection(
-      lines,
-      card,
-      "reasoning",
-      "REASONING SUMMARY",
-      reasoning.flatMap((item) => splitLines(item.detail || item.output)),
-      "reasoning",
-      width,
-      collapsed,
-    );
-  }
-  if (activity.length) {
-    pushSection(
-      lines,
-      card,
-      "activity",
-      `ACTIVITY ${activity.length}`,
-      activity.flatMap(activityText),
-      "activity",
-      width,
-      collapsed,
-    );
-  }
-  if (assistantMessages.length) {
-    pushSection(
-      lines,
-      card,
-      "messages",
-      `MESSAGES ${assistantMessages.length}`,
-      assistantMessages.flatMap((message, messageIndex) => [
-        ...(assistantMessages.length > 1
-          ? [`${phaseLabel(message.phase)}${messageIndex + 1 < assistantMessages.length ? "" : ""}`]
-          : []),
-        ...splitLines(message.text),
-        ...(messageIndex + 1 < assistantMessages.length ? [""] : []),
-      ]),
-      "assistant",
-      width,
-      collapsed,
-    );
-  }
+  for (const entry of card.entries) pushEntry(lines, state, card, entry, width, foldToggles);
   lines.push(line(card, "bottom", borderBottom(width), "muted"));
   return lines;
+};
+
+const pushEntry = (
+  lines: TranscriptLine[],
+  state: CockpitState,
+  card: TurnCard,
+  entry: TranscriptEntry,
+  width: number,
+  foldToggles: ReadonlySet<string>,
+) => {
+  if (entry.kind === "message") {
+    const message = state.messages.find((candidate) => candidate.id === entry.sourceId);
+    if (!message) return;
+    pushSection(
+      lines,
+      card,
+      entry.id,
+      messageLabel(message),
+      splitLines(message.text),
+      message.role === "user" ? "user" : "assistant",
+      width,
+      foldToggles,
+      false,
+    );
+    return;
+  }
+  if (entry.kind === "turnPlan") {
+    const plan = state.turnPlans[entry.sourceId];
+    if (!plan) return;
+    const completed = plan.steps.filter((step) => step.status === "completed").length;
+    pushSection(
+      lines,
+      card,
+      entry.id,
+      `PLAN ${completed}/${plan.steps.length}`,
+      planText(plan),
+      "plan",
+      width,
+      foldToggles,
+      false,
+    );
+    return;
+  }
+  const activity = state.activities.find((candidate) => candidate.id === entry.sourceId);
+  if (!activity) return;
+  if (entry.kind === "plan") {
+    pushSection(lines, card, entry.id, "PLAN", splitLines(activity.output || activity.detail), "plan", width, foldToggles, false);
+    return;
+  }
+  if (entry.kind === "reasoning") {
+    pushSection(lines, card, entry.id, "REASONING SUMMARY", splitLines(activity.detail || activity.output), "reasoning", width, foldToggles, false);
+    return;
+  }
+  if (entry.kind === "activityOutput") {
+    pushSection(
+      lines,
+      card,
+      entry.id,
+      `ACTIVITY: OUTPUT · ${activityGlyph(activity)}`,
+      splitLines(activity.output),
+      "activity",
+      width,
+      foldToggles,
+      true,
+    );
+    return;
+  }
+  pushSection(
+    lines,
+    card,
+    entry.id,
+    `${activityLabel(activity)} · ${activityGlyph(activity)}`,
+    activityDescription(activity),
+    "activity",
+    width,
+    foldToggles,
+    true,
+  );
 };
 
 const pushSection = (
@@ -167,10 +167,11 @@ const pushSection = (
   content: string[],
   tone: TranscriptTone,
   width: number,
-  collapsed: ReadonlySet<string>,
+  foldToggles: ReadonlySet<string>,
+  collapsedByDefault: boolean,
 ) => {
   const toggleKey = `${card.id}:${section}`;
-  const isCollapsed = collapsed.has(toggleKey);
+  const isCollapsed = collapsedByDefault !== foldToggles.has(toggleKey);
   lines.push({
     ...line(card, "section", `├─ [${isCollapsed ? "+" : "−"}] ${label}`, tone),
     toggleKey,
@@ -191,22 +192,27 @@ const pushSection = (
   }
 };
 
-const activityText = (activity: Activity): string[] => {
+const activityDescription = (activity: Activity): string[] => {
   const duration = activity.durationMs === null ? "" : ` · ${formatDuration(activity.durationMs)}`;
-  const heading = `${activityGlyph(activity)} ${activity.label}${duration}`;
   return [
-    heading,
+    `${activity.label}${duration}`,
     ...(activity.detail ? splitLines(activity.detail) : []),
-    ...(activity.output ? splitLines(activity.output) : []),
-    "",
   ];
 };
 
-const messageText = (messages: ChatMessage[]): string[] =>
-  messages.flatMap((message, index) => [
-    ...splitLines(message.text),
-    ...(index + 1 < messages.length ? [""] : []),
-  ]);
+const activityLabel = (activity: Activity): string => {
+  if (activity.kind === "command") return "ACTIVITY: COMMAND";
+  if (activity.kind === "file") return "ACTIVITY: FILE CHANGE";
+  if (activity.kind === "tool") return "ACTIVITY: TOOL";
+  if (activity.kind === "search") return "ACTIVITY: SEARCH";
+  if (activity.kind === "agent") return "ACTIVITY: AGENT";
+  return "ACTIVITY: OTHER";
+};
+
+const planText = (plan: TurnPlan): string[] => [
+  ...(plan.explanation ? [plan.explanation, ""] : []),
+  ...plan.steps.map((step) => `${planGlyph(step.status)} ${step.step}`),
+];
 
 const splitLines = (value: string): string[] =>
   value ? value.replaceAll("\r\n", "\n").replaceAll("\r", "\n").split("\n") : [];
@@ -224,10 +230,13 @@ const line = (
   tone,
 });
 
-const phaseLabel = (phase: string | undefined): string => {
-  if (phase === "commentary") return "WORKING";
-  if (phase === "final_answer") return "FINAL";
-  return phase ? phase.replaceAll("_", " ").toUpperCase() : "RESPONSE";
+const messageLabel = (message: ChatMessage): string => {
+  if (message.role === "user") return "YOU";
+  if (message.phase === "commentary") return "MODEL: WORKING";
+  if (message.phase === "final_answer") return "MODEL: FINAL";
+  return message.phase
+    ? `MODEL: ${message.phase.replaceAll("_", " ").toUpperCase()}`
+    : "MODEL RESPONSE";
 };
 
 const planGlyph = (status: string): string =>
