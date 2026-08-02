@@ -167,6 +167,43 @@ describe("cockpit presentation", () => {
     ]);
   });
 
+  it("assigns stable unique row identities when a turn repeats the same entry type", () => {
+    const state = reduceEvent(createInitialState("/work/repo"), {
+      type: "history.loaded",
+      items: [
+        {
+          id: "file-1",
+          turnId: "turn-repeat",
+          type: "fileChange",
+          changes: [{ path: "src/one.ts", kind: "update" }],
+        },
+        {
+          id: "file-2",
+          turnId: "turn-repeat",
+          type: "fileChange",
+          changes: [{ path: "src/two.ts", kind: "update" }],
+        },
+        {
+          id: "working-1",
+          turnId: "turn-repeat",
+          type: "agentMessage",
+          phase: "commentary",
+          text: "First update",
+        },
+        {
+          id: "working-2",
+          turnId: "turn-repeat",
+          type: "agentMessage",
+          phase: "commentary",
+          text: "Second update",
+        },
+      ],
+    });
+
+    const lines = buildTranscriptLines(state, 52);
+    expect(new Set(lines.map((line) => line.id)).size).toBe(lines.length);
+  });
+
   it("preserves message characters while wrapping instead of replacing them with ellipses", () => {
     const value = "  indented text with  double spaces and a-very-long-token";
     expect(wrapText(value, 12).join("")).toBe(value);

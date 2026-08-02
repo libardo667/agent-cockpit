@@ -174,6 +174,7 @@ const pushSection = (
   const isCollapsed = collapsedByDefault !== foldToggles.has(toggleKey);
   lines.push({
     ...line(card, "section", `├─ [${isCollapsed ? "+" : "−"}] ${label}`, tone),
+    id: `${toggleKey}:section`,
     toggleKey,
   });
   if (isCollapsed) return;
