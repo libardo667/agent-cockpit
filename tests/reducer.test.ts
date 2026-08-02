@@ -26,6 +26,7 @@ describe("cockpit state reducer", () => {
       type: "item.started",
       item: {
         id: "cmd-1",
+        turnId: "turn-1",
         type: "commandExecution",
         command: "npm test",
         cwd: "/work/repo",
@@ -72,6 +73,7 @@ describe("cockpit state reducer", () => {
       type: "item.completed",
       item: {
         id: "cmd-1",
+        turnId: "turn-1",
         type: "commandExecution",
         command: "npm test",
         cwd: "/work/repo",
@@ -115,6 +117,73 @@ describe("cockpit state reducer", () => {
     ]);
   });
 
+  it("keeps a streaming plan in its turn and treats the completed text as authoritative", () => {
+    let state = reduceEvent(createInitialState("/work/repo"), {
+      type: "item.started",
+      turnId: "turn-plan",
+      item: { id: "plan-1", turnId: "turn-plan", type: "plan", text: "" },
+    });
+    state = reduceEvent(state, {
+      type: "plan.delta",
+      itemId: "plan-1",
+      turnId: "turn-plan",
+      delta: "Draft plan with extra words",
+    });
+    state = reduceEvent(state, {
+      type: "item.completed",
+      turnId: "turn-plan",
+      item: { id: "plan-1", turnId: "turn-plan", type: "plan", text: "Final plan" },
+    });
+
+    expect(state.activities).toEqual([
+      expect.objectContaining({
+        id: "plan-1",
+        turnId: "turn-plan",
+        kind: "plan",
+        output: "Final plan",
+      }),
+    ]);
+  });
+
+  it("preserves reasoning summary part boundaries instead of stitching headings together", () => {
+    let state = reduceEvent(createInitialState("/work/repo"), {
+      type: "item.started",
+      turnId: "turn-reasoning",
+      item: { id: "reason-1", turnId: "turn-reasoning", type: "reasoning", summary: [] },
+    });
+    state = reduceEvent(state, {
+      type: "reasoning.delta",
+      itemId: "reason-1",
+      turnId: "turn-reasoning",
+      delta: "Do xyz",
+    });
+    state = reduceEvent(state, {
+      type: "reasoning.part",
+      itemId: "reason-1",
+      turnId: "turn-reasoning",
+    });
+    state = reduceEvent(state, {
+      type: "reasoning.delta",
+      itemId: "reason-1",
+      turnId: "turn-reasoning",
+      delta: "Do abc",
+    });
+
+    expect(state.activities[0]?.output).toBe("Do xyz\n\nDo abc");
+
+    state = reduceEvent(state, {
+      type: "item.completed",
+      turnId: "turn-reasoning",
+      item: {
+        id: "reason-1",
+        turnId: "turn-reasoning",
+        type: "reasoning",
+        summary: ["Do xyz", "Do abc", "Do jkl"],
+      },
+    });
+    expect(state.activities[0]?.detail).toBe("Do xyz\n\nDo abc\n\nDo jkl");
+  });
+
   it("replaces the prior session with resumed user and agent history", () => {
     let state = createInitialState("/work/first");
     state = reduceEvent(state, {
@@ -136,18 +205,103 @@ describe("cockpit state reducer", () => {
       items: [
         {
           id: "user-2",
+          turnId: "turn-old",
           type: "userMessage",
           content: [{ type: "text", text: "The complete user message" }],
         },
-        { id: "agent-2", type: "agentMessage", text: "The complete response" },
+        { id: "agent-2", turnId: "turn-old", type: "agentMessage", text: "The complete response" },
       ],
     });
 
     expect(state.cwd).toBe("/work/other");
     expect(state.transport).toBe("shared");
     expect(state.messages).toEqual([
-      { id: "user-2", role: "user", text: "The complete user message" },
-      { id: "agent-2", role: "assistant", text: "The complete response" },
+      { id: "user-2", turnId: "turn-old", role: "user", text: "The complete user message" },
+      { id: "agent-2", turnId: "turn-old", role: "assistant", text: "The complete response" },
     ]);
+    expect(state.turnOrder).toEqual(["turn-old"]);
+  });
+
+  it("merges phone-authored messages and missed items in server chronology", () => {
+    let state = createInitialState("/work/repo");
+    state = reduceEvent(state, {
+      type: "session.ready",
+      threadId: "thread-1",
+      model: "test-model",
+      cwd: "/work/repo",
+      approvalPolicy: "never",
+      sandbox: "workspaceWrite",
+      transport: "shared",
+    });
+    state = reduceEvent(state, { type: "turn.started", turnId: "turn-2" });
+    state = reduceEvent(state, {
+      type: "item.started",
+      turnId: "turn-2",
+      item: {
+        id: "phone-user",
+        turnId: "turn-2",
+        type: "userMessage",
+        content: [{ type: "text", text: "Sent from the phone" }],
+      },
+    });
+    state = reduceEvent(state, {
+      type: "message.delta",
+      itemId: "phone-agent",
+      turnId: "turn-2",
+      delta: "A newer streamed response",
+    });
+    state = reduceEvent(state, {
+      type: "history.synced",
+      items: [
+        {
+          id: "older-user",
+          turnId: "turn-1",
+          type: "userMessage",
+          content: [{ type: "text", text: "Earlier request" }],
+        },
+        { id: "older-agent", turnId: "turn-1", type: "agentMessage", text: "Earlier answer" },
+        {
+          id: "phone-user",
+          turnId: "turn-2",
+          type: "userMessage",
+          content: [{ type: "text", text: "Sent from the phone" }],
+        },
+        {
+          id: "phone-commentary",
+          turnId: "turn-2",
+          type: "agentMessage",
+          phase: "commentary",
+          text: "Earlier working update",
+        },
+        {
+          id: "phone-agent",
+          turnId: "turn-2",
+          type: "agentMessage",
+          status: "inProgress",
+          text: "A newer streamed",
+        },
+      ],
+      activeTurnId: "turn-2",
+      status: "inProgress",
+      syncedAt: 1234,
+    });
+
+    expect(state.messages.filter((message) => message.id === "phone-user")).toHaveLength(1);
+    expect(state.messages).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ id: "older-user", turnId: "turn-1" }),
+        expect.objectContaining({ id: "phone-user", turnId: "turn-2" }),
+      ]),
+    );
+    expect(state.turnOrder).toEqual(["turn-1", "turn-2"]);
+    expect(
+      state.messages
+        .filter((message) => message.turnId === "turn-2" && message.role === "assistant")
+        .map((message) => message.id),
+    ).toEqual(["phone-commentary", "phone-agent"]);
+    expect(state.messages.find((message) => message.id === "phone-agent")?.text).toBe(
+      "A newer streamed response",
+    );
+    expect(state.lastSyncedAt).toBe(1234);
   });
 });

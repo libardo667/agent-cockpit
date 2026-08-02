@@ -1,60 +1,100 @@
 import { describe, expect, it } from "vitest";
 
-import { terminalTitle, workspaceName } from "../src/ui/presentation.js";
+import { createInitialState, reduceEvent } from "../src/state/reducer.js";
 import { parseMouseInput } from "../src/ui/mouse.js";
-import { buildTranscriptLines, transcriptViewport } from "../src/ui/transcript.js";
+import { terminalTitle, workspaceName } from "../src/ui/presentation.js";
+import {
+  buildTranscriptLines,
+  transcriptToggleKeys,
+  transcriptViewport,
+  wrapText,
+} from "../src/ui/transcript.js";
 
 describe("cockpit presentation", () => {
-  it("keeps every message character reachable through the transcript viewport", () => {
-    const marker = "FINAL-MARKER";
-    const lines = buildTranscriptLines(
-      [
-        { id: "user", role: "user", text: "A user question with its own card" },
+  it("renders chronological turn cards with every layer expanded and reachable", () => {
+    let state = createInitialState("/work/repo");
+    state = reduceEvent(state, {
+      type: "history.loaded",
+      items: [
         {
-          id: "agent",
-          role: "assistant",
-          phase: "commentary",
-          text: `${"A deliberately long answer. ".repeat(12)}${marker}`,
+          id: "user-1",
+          turnId: "turn-1",
+          type: "userMessage",
+          content: [{ type: "text", text: "First request" }],
         },
+        { id: "agent-1", turnId: "turn-1", type: "agentMessage", text: "First answer" },
+        {
+          id: "user-2",
+          turnId: "turn-2",
+          type: "userMessage",
+          content: [{ type: "text", text: "Second request" }],
+        },
+        {
+          id: "plan-2",
+          turnId: "turn-2",
+          type: "plan",
+          text: "Persisted plan text remains in the plan layer.",
+        },
+        {
+          id: "reason-2",
+          turnId: "turn-2",
+          type: "reasoning",
+          summary: ["Reasoning stays complete."],
+        },
+        {
+          id: "cmd-2",
+          turnId: "turn-2",
+          type: "commandExecution",
+          command: "npm test",
+          aggregatedOutput: `all output stays visible\nFINAL-MARKER`,
+        },
+        { id: "agent-2", turnId: "turn-2", type: "agentMessage", phase: "final_answer", text: "Second answer" },
       ],
-      32,
-    );
+    });
+    state = reduceEvent(state, {
+      type: "plan.updated",
+      turnId: "turn-2",
+      steps: [{ step: "Ship the layered view", status: "inProgress" }],
+    });
+
+    const lines = buildTranscriptLines(state, 42);
     const visibleIds = new Set<string>();
-    const maxOffset = transcriptViewport(lines, 5, Number.MAX_SAFE_INTEGER).maxOffset;
+    const maxOffset = transcriptViewport(lines, 6, Number.MAX_SAFE_INTEGER).maxOffset;
     for (let offset = 0; offset <= maxOffset; offset += 1) {
-      for (const line of transcriptViewport(lines, 5, offset).lines) visibleIds.add(line.id);
+      for (const line of transcriptViewport(lines, 6, offset).lines) visibleIds.add(line.id);
     }
 
-    expect(lines.some((line) => line.text.includes(marker))).toBe(true);
+    expect(lines.filter((line) => line.kind === "top").map((line) => line.cardId)).toEqual([
+      "turn-1",
+      "turn-2",
+    ]);
+    expect(transcriptToggleKeys(lines)).toEqual([
+      "turn-1:prompt",
+      "turn-1:messages",
+      "turn-2:prompt",
+      "turn-2:plan",
+      "turn-2:reasoning",
+      "turn-2:activity",
+      "turn-2:messages",
+    ]);
+    expect(lines.some((line) => line.text.includes("FINAL-MARKER"))).toBe(true);
+    expect(lines.some((line) => line.text.includes("Persisted plan text"))).toBe(true);
     expect(lines.some((line) => line.text.includes("…"))).toBe(false);
     expect(visibleIds).toEqual(new Set(lines.map((line) => line.id)));
-    expect(lines).toEqual(
+
+    const collapsed = buildTranscriptLines(state, 42, new Set(["turn-2:activity"]));
+    expect(collapsed).toEqual(
       expect.arrayContaining([
-        expect.objectContaining({ role: "user", kind: "top", text: expect.stringContaining("YOU") }),
-        expect.objectContaining({
-          role: "assistant",
-          kind: "top",
-          text: expect.stringContaining("CODEX · WORKING"),
-        }),
+        expect.objectContaining({ toggleKey: "turn-2:activity", text: expect.stringContaining("[+] ACTIVITY") }),
       ]),
     );
+    expect(collapsed.some((line) => line.text.includes("FINAL-MARKER"))).toBe(false);
+  });
 
-    const cards = buildTranscriptLines(
-      [
-        { id: "first", role: "user", text: "First complete card" },
-        { id: "second", role: "assistant", text: "Second complete card" },
-      ],
-      32,
-    );
-    const latestPage = transcriptViewport(cards, 3, 0);
-    expect(latestPage.lines.map((line) => line.messageId)).toEqual([
-      "second",
-      "second",
-      "second",
-    ]);
-    expect(latestPage.lines[0]?.kind).toBe("top");
-    expect(latestPage.lines.at(-1)?.kind).toBe("bottom");
-    expect(transcriptViewport(cards, 3, 1).start).toBe(latestPage.start - 1);
+  it("preserves message characters while wrapping instead of replacing them with ellipses", () => {
+    const value = "  indented text with  double spaces and a-very-long-token";
+    expect(wrapText(value, 12).join("")).toBe(value);
+    expect(wrapText(value, 12).join("")).not.toContain("…");
   });
 
   it("puts the workspace and running state in the terminal title", () => {
@@ -65,10 +105,28 @@ describe("cockpit presentation", () => {
     expect(terminalTitle("/work/kenshi-agent-env", "completed")).toContain("○ idle");
   });
 
-  it("recognizes SGR mouse wheel input before it can enter the composer", () => {
-    expect(parseMouseInput("[<64;80;12M")).toEqual({ wheel: "up" });
-    expect(parseMouseInput("\u001B[<65;80;12M")).toEqual({ wheel: "down" });
-    expect(parseMouseInput("[<0;80;12M")).toEqual({ wheel: null });
+  it("recognizes wheel and click coordinates before mouse input reaches the composer", () => {
+    expect(parseMouseInput("[<64;80;12M")).toEqual({
+      action: "wheel",
+      wheel: "up",
+      button: 0,
+      x: 80,
+      y: 12,
+    });
+    expect(parseMouseInput("\u001B[<65;80;12M")).toEqual({
+      action: "wheel",
+      wheel: "down",
+      button: 1,
+      x: 80,
+      y: 12,
+    });
+    expect(parseMouseInput("[<0;120;7M")).toEqual({
+      action: "press",
+      wheel: null,
+      button: 0,
+      x: 120,
+      y: 7,
+    });
     expect(parseMouseInput("ordinary input")).toBeNull();
   });
 });

@@ -42,6 +42,8 @@ export class CodexProvider extends EventEmitter implements AgentProvider {
   #cwd: string;
   #transportKind: "shared" | "private" = "private";
   #started = false;
+  #syncing = false;
+  #hasPersistedThread = false;
 
   constructor(options: CodexProviderOptions) {
     super();
@@ -80,7 +82,7 @@ export class CodexProvider extends EventEmitter implements AgentProvider {
     };
     if (this.#options.model) startParams.model = this.#options.model;
     const response = asRecord(await rpc.request("thread/start", startParams));
-    this.#adoptThread(response);
+    this.#adoptThread(response, false);
   }
 
   async send(text: string): Promise<void> {
@@ -104,8 +106,12 @@ export class CodexProvider extends EventEmitter implements AgentProvider {
     );
     const turn = asRecord(response.turn);
     if (turn.id) {
+      this.#hasPersistedThread = true;
       this.#activeTurnId = String(turn.id);
       this.#emit({ type: "turn.started", turnId: this.#activeTurnId });
+      for (const item of turnItems(turn, this.#activeTurnId)) {
+        this.#emit({ type: "item.completed", item, turnId: this.#activeTurnId });
+      }
     }
   }
 
@@ -151,19 +157,46 @@ export class CodexProvider extends EventEmitter implements AgentProvider {
     if (priorThreadId) {
       await rpc.request("thread/unsubscribe", { threadId: priorThreadId }).catch(() => undefined);
     }
-    this.#adoptThread(response);
+    this.#adoptThread(response, true);
 
     const thread = asRecord(response.thread);
     const turns = Array.isArray(thread.turns) ? thread.turns.map(asRecord) : [];
-    const items = turns.flatMap((turn) =>
-      Array.isArray(turn.items) ? (turn.items as RawItem[]) : [],
-    );
+    const items = turns.flatMap((turn) => turnItems(turn));
     this.#emit({ type: "history.loaded", items });
 
     const activeTurn = turns.findLast((turn) => turn.status === "inProgress");
     if (activeTurn?.id) {
       this.#activeTurnId = String(activeTurn.id);
       this.#emit({ type: "turn.started", turnId: this.#activeTurnId });
+    }
+  }
+
+  async syncThread(): Promise<void> {
+    if (this.#syncing || !this.#threadId || !this.#hasPersistedThread) return;
+    const requestedThreadId = this.#threadId;
+    this.#syncing = true;
+    try {
+      const response = asRecord(
+        await this.#requireRpc().request("thread/read", {
+          threadId: requestedThreadId,
+          includeTurns: true,
+        }),
+      );
+      if (this.#threadId !== requestedThreadId) return;
+      const thread = asRecord(response.thread);
+      const turns = Array.isArray(thread.turns) ? thread.turns.map(asRecord) : [];
+      const activeTurn = turns.findLast((turn) => turn.status === "inProgress");
+      this.#activeTurnId = activeTurn?.id ? String(activeTurn.id) : null;
+      const runtimeStatus = String(asRecord(thread.status).type ?? "idle");
+      this.#emit({
+        type: "history.synced",
+        items: turns.flatMap((turn) => turnItems(turn)),
+        activeTurnId: this.#activeTurnId,
+        status: runtimeStatus === "active" ? "inProgress" : runtimeStatus,
+        syncedAt: Date.now(),
+      });
+    } finally {
+      this.#syncing = false;
     }
   }
 
@@ -209,10 +242,12 @@ export class CodexProvider extends EventEmitter implements AgentProvider {
 
   #onNotification(notification: RpcNotification): void {
     const params = notification.params;
+    if (isThreadEvent(notification.method) && !this.#isCurrentThread(params)) return;
     switch (notification.method) {
       case "turn/started": {
         const turn = asRecord(params.turn);
         if (!turn.id) return;
+        this.#hasPersistedThread = true;
         this.#activeTurnId = String(turn.id);
         this.#emit({ type: "turn.started", turnId: this.#activeTurnId });
         return;
@@ -238,22 +273,40 @@ export class CodexProvider extends EventEmitter implements AgentProvider {
           type: "plan.updated",
           steps: Array.isArray(params.plan) ? (params.plan as PlanStep[]) : [],
           ...(typeof params.explanation === "string" ? { explanation: params.explanation } : {}),
+          ...(params.turnId ? { turnId: String(params.turnId) } : {}),
         });
         return;
       case "turn/diff/updated":
         this.#emit({ type: "diff.updated", diff: String(params.diff ?? "") });
         return;
-      case "item/started":
-        this.#emit({ type: "item.started", item: asRecord(params.item) as RawItem });
+      case "item/started": {
+        const turnId = notificationTurnId(params, this.#activeTurnId);
+        this.#emit({ type: "item.started", item: withTurn(params.item, turnId), ...(turnId ? { turnId } : {}) });
         return;
-      case "item/completed":
-        this.#emit({ type: "item.completed", item: asRecord(params.item) as RawItem });
+      }
+      case "item/completed": {
+        const turnId = notificationTurnId(params, this.#activeTurnId);
+        this.#emit({ type: "item.completed", item: withTurn(params.item, turnId), ...(turnId ? { turnId } : {}) });
         return;
+      }
       case "item/commandExecution/outputDelta":
         this.#emit({
           type: "item.output",
           itemId: String(params.itemId),
           delta: String(params.delta ?? ""),
+          ...(notificationTurnId(params, this.#activeTurnId)
+            ? { turnId: notificationTurnId(params, this.#activeTurnId) as string }
+            : {}),
+        });
+        return;
+      case "item/plan/delta":
+        this.#emit({
+          type: "plan.delta",
+          itemId: String(params.itemId),
+          delta: String(params.delta ?? ""),
+          ...(notificationTurnId(params, this.#activeTurnId)
+            ? { turnId: notificationTurnId(params, this.#activeTurnId) as string }
+            : {}),
         });
         return;
       case "item/agentMessage/delta":
@@ -261,6 +314,10 @@ export class CodexProvider extends EventEmitter implements AgentProvider {
           type: "message.delta",
           itemId: String(params.itemId),
           delta: String(params.delta ?? ""),
+          ...(typeof params.phase === "string" ? { phase: params.phase } : {}),
+          ...(notificationTurnId(params, this.#activeTurnId)
+            ? { turnId: notificationTurnId(params, this.#activeTurnId) as string }
+            : {}),
         });
         return;
       case "item/reasoning/summaryTextDelta":
@@ -268,6 +325,18 @@ export class CodexProvider extends EventEmitter implements AgentProvider {
           type: "reasoning.delta",
           itemId: String(params.itemId),
           delta: String(params.delta ?? ""),
+          ...(notificationTurnId(params, this.#activeTurnId)
+            ? { turnId: notificationTurnId(params, this.#activeTurnId) as string }
+            : {}),
+        });
+        return;
+      case "item/reasoning/summaryPartAdded":
+        this.#emit({
+          type: "reasoning.part",
+          itemId: String(params.itemId),
+          ...(notificationTurnId(params, this.#activeTurnId)
+            ? { turnId: notificationTurnId(params, this.#activeTurnId) as string }
+            : {}),
         });
         return;
       case "thread/tokenUsage/updated": {
@@ -326,11 +395,16 @@ export class CodexProvider extends EventEmitter implements AgentProvider {
     return this.#rpc;
   }
 
-  #adoptThread(response: Record<string, unknown>): void {
+  #isCurrentThread(params: Record<string, unknown>): boolean {
+    return !params.threadId || !this.#threadId || String(params.threadId) === this.#threadId;
+  }
+
+  #adoptThread(response: Record<string, unknown>, persisted: boolean): void {
     const thread = asRecord(response.thread);
     this.#threadId = String(thread.id);
     this.#cwd = String(response.cwd ?? thread.cwd ?? this.#cwd);
     this.#activeTurnId = null;
+    this.#hasPersistedThread = persisted;
     this.#emit({
       type: "session.ready",
       threadId: this.#threadId,
@@ -346,6 +420,29 @@ export class CodexProvider extends EventEmitter implements AgentProvider {
     this.emit("event", event);
   }
 }
+
+const turnItems = (turn: Record<string, unknown>, fallbackTurnId?: string): RawItem[] => {
+  const turnId = turn.id ? String(turn.id) : fallbackTurnId;
+  return Array.isArray(turn.items)
+    ? turn.items.map((item) => withTurn(item, turnId))
+    : [];
+};
+
+const withTurn = (value: unknown, turnId?: string | null): RawItem => {
+  const item = asRecord(value) as RawItem;
+  return turnId ? { ...item, turnId } : item;
+};
+
+const notificationTurnId = (
+  params: Record<string, unknown>,
+  fallback: string | null,
+): string | null => (params.turnId ? String(params.turnId) : fallback);
+
+const isThreadEvent = (method: string): boolean =>
+  method.startsWith("turn/") ||
+  method.startsWith("item/") ||
+  method.startsWith("thread/tokenUsage/") ||
+  method === "serverRequest/resolved";
 
 const sandboxName = (sandbox: unknown): string => {
   const value = asRecord(sandbox);

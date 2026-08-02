@@ -62,6 +62,28 @@ class FakeRpc extends EventEmitter implements RpcTransport {
         sandbox: { type: "workspaceWrite" },
       };
     }
+    if (method === "thread/read") {
+      return {
+        thread: {
+          id: "thread-2",
+          status: { type: "idle" },
+          turns: [
+            {
+              id: "turn-old",
+              status: "completed",
+              items: [
+                {
+                  id: "user-old",
+                  type: "userMessage",
+                  content: [{ type: "text", text: "Continue the parser" }],
+                },
+                { id: "agent-old", type: "agentMessage", text: "I found the issue." },
+              ],
+            },
+          ],
+        },
+      };
+    }
     return {};
   });
   readonly notify = vi.fn();
@@ -78,6 +100,7 @@ describe("CodexProvider", () => {
     provider.on("event", (event) => events.push(event));
 
     await provider.start();
+    await provider.syncThread();
     await provider.send("Implement the parser");
     await provider.send("Focus on the failing test first");
 
@@ -169,6 +192,7 @@ describe("CodexProvider", () => {
 
     const threads = await provider.listThreads();
     await provider.resumeThread("thread-2");
+    await provider.syncThread();
     await provider.send("Keep going");
 
     expect(threads).toEqual([
@@ -185,6 +209,10 @@ describe("CodexProvider", () => {
     );
     expect(rpc.request).toHaveBeenCalledWith("thread/unsubscribe", { threadId: "thread-1" });
     expect(rpc.request).toHaveBeenCalledWith("thread/resume", { threadId: "thread-2" });
+    expect(rpc.request).toHaveBeenCalledWith("thread/read", {
+      threadId: "thread-2",
+      includeTurns: true,
+    });
     expect(rpc.request).toHaveBeenCalledWith(
       "turn/start",
       expect.objectContaining({ threadId: "thread-2", cwd: "/work/other" }),
@@ -196,10 +224,64 @@ describe("CodexProvider", () => {
       expect.objectContaining({
         type: "history.loaded",
         items: expect.arrayContaining([
-          expect.objectContaining({ id: "user-old" }),
-          expect.objectContaining({ id: "agent-old" }),
+          expect.objectContaining({ id: "user-old", turnId: "turn-old" }),
+          expect.objectContaining({ id: "agent-old", turnId: "turn-old" }),
         ]),
       }),
     );
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        type: "history.synced",
+        status: "idle",
+        activeTurnId: null,
+        items: expect.arrayContaining([
+          expect.objectContaining({ id: "user-old", turnId: "turn-old" }),
+        ]),
+      }),
+    );
+  });
+
+  it("accepts live user messages authored by another subscribed client", async () => {
+    const rpc = new FakeRpc();
+    const provider = new CodexProvider({ cwd: "/work/repo", rpc });
+    const events: unknown[] = [];
+    provider.on("event", (event) => events.push(event));
+    await provider.start();
+
+    rpc.emit("notification", {
+      method: "turn/started",
+      params: { threadId: "thread-1", turn: { id: "turn-phone" } },
+    });
+    rpc.emit("notification", {
+      method: "item/started",
+      params: {
+        threadId: "thread-1",
+        turnId: "turn-phone",
+        item: {
+          id: "phone-user",
+          type: "userMessage",
+          content: [{ type: "text", text: "Continue from my phone" }],
+        },
+      },
+    });
+    rpc.emit("notification", {
+      method: "item/reasoning/summaryPartAdded",
+      params: { threadId: "thread-1", turnId: "turn-phone", itemId: "reason-phone" },
+    });
+
+    expect(events).toContainEqual({
+      type: "item.started",
+      turnId: "turn-phone",
+      item: expect.objectContaining({
+        id: "phone-user",
+        type: "userMessage",
+        turnId: "turn-phone",
+      }),
+    });
+    expect(events).toContainEqual({
+      type: "reasoning.part",
+      turnId: "turn-phone",
+      itemId: "reason-phone",
+    });
   });
 });

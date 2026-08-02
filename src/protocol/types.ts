@@ -31,6 +31,7 @@ export interface PlanStep {
 export interface RawItem {
   id: string;
   type: string;
+  turnId?: string;
   status?: string;
   text?: string;
   phase?: string;
@@ -91,15 +92,24 @@ export type ProviderEvent =
       transport?: "shared" | "private";
     }
   | { type: "history.loaded"; items: RawItem[] }
+  | {
+      type: "history.synced";
+      items: RawItem[];
+      activeTurnId: string | null;
+      status: string;
+      syncedAt: number;
+    }
   | { type: "turn.started"; turnId: string }
   | { type: "turn.completed"; turnId: string; status: string; error?: string }
-  | { type: "plan.updated"; steps: PlanStep[]; explanation?: string }
+  | { type: "plan.updated"; steps: PlanStep[]; explanation?: string; turnId?: string }
   | { type: "diff.updated"; diff: string }
-  | { type: "item.started"; item: RawItem }
-  | { type: "item.completed"; item: RawItem }
-  | { type: "item.output"; itemId: string; delta: string }
-  | { type: "message.delta"; itemId: string; delta: string; phase?: string }
-  | { type: "reasoning.delta"; itemId: string; delta: string }
+  | { type: "item.started"; item: RawItem; turnId?: string }
+  | { type: "item.completed"; item: RawItem; turnId?: string }
+  | { type: "item.output"; itemId: string; delta: string; turnId?: string }
+  | { type: "plan.delta"; itemId: string; delta: string; turnId?: string }
+  | { type: "message.delta"; itemId: string; delta: string; phase?: string; turnId?: string }
+  | { type: "reasoning.delta"; itemId: string; delta: string; turnId?: string }
+  | { type: "reasoning.part"; itemId: string; turnId?: string }
   | { type: "request.received"; request: PendingRequest }
   | { type: "request.resolved"; requestId: RequestId }
   | { type: "token.updated"; usage: TokenUsage }
@@ -113,6 +123,7 @@ export interface AgentProvider extends EventEmitter {
   interrupt(): Promise<void>;
   listThreads(): Promise<AgentThreadSummary[]>;
   resumeThread(threadId: string): Promise<void>;
+  syncThread(): Promise<void>;
   resolveRequest(id: RequestId, decision: unknown): void;
   close(): void;
 }

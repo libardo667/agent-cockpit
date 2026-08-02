@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Box, Text, useApp, useInput, useStdout } from "ink";
 
 import type {
@@ -14,16 +14,28 @@ import {
   createInitialState,
   reduceEvent,
   resolvePendingRequest,
-  type Activity,
   type CockpitState,
+  type WorkspaceFile,
 } from "../state/reducer.js";
-import { readWorkspaceSnapshot } from "../workspace/git.js";
-import { terminalTitle, workspaceName } from "./presentation.js";
+import {
+  commitWorkspace,
+  readWorkspaceDiff,
+  readWorkspaceSnapshot,
+  stageAllWorkspaceFiles,
+  stageWorkspaceFile,
+  unstageAllWorkspaceFiles,
+  unstageWorkspaceFile,
+  type WorkspaceDiff,
+} from "../workspace/git.js";
 import { parseMouseInput } from "./mouse.js";
+import { terminalTitle, workspaceName } from "./presentation.js";
 import {
   buildTranscriptLines,
+  transcriptToggleKeys,
   transcriptViewport,
+  wrapText,
   type TranscriptLine,
+  type TranscriptTone,
   type TranscriptViewport,
 } from "./transcript.js";
 
@@ -47,6 +59,20 @@ interface ThreadPickerState {
   error: string | null;
 }
 
+interface DiffState {
+  file: WorkspaceFile;
+  value: WorkspaceDiff | null;
+  loading: boolean;
+  error: string | null;
+  offset: number;
+}
+
+type Focus = "composer" | "fold" | "git" | "chat" | "diff";
+type ComposerMode = "chat" | "commit";
+
+const BODY_FIRST_CONTENT_Y = 4;
+const GIT_FIRST_FILE_Y = 5;
+
 export const App = ({ provider, cwd }: AppProps) => {
   const { exit } = useApp();
   const { stdout } = useStdout();
@@ -57,12 +83,19 @@ export const App = ({ provider, cwd }: AppProps) => {
   const [state, setState] = useState(() => createInitialState(cwd));
   const [input, setInput] = useState("");
   const [cursor, setCursor] = useState(0);
+  const [composerMode, setComposerMode] = useState<ComposerMode>("chat");
   const [questionIndex, setQuestionIndex] = useState(0);
-  const [questionAnswers, setQuestionAnswers] = useState<Record<string, { answers: string[] }>>(
-    {},
-  );
+  const [questionAnswers, setQuestionAnswers] = useState<Record<string, { answers: string[] }>>({});
   const [transcriptOffset, setTranscriptOffset] = useState(0);
+  const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set());
+  const [selectedToggle, setSelectedToggle] = useState<string | null>(null);
   const [threadPicker, setThreadPicker] = useState<ThreadPickerState | null>(null);
+  const [focus, setFocus] = useState<Focus>("composer");
+  const [gitSelected, setGitSelected] = useState(0);
+  const [gitNotice, setGitNotice] = useState<string | null>(null);
+  const [syncError, setSyncError] = useState<string | null>(null);
+  const [gitBusy, setGitBusy] = useState(false);
+  const [diff, setDiff] = useState<DiffState | null>(null);
   const stateRef = useRef(state);
   const priorTranscriptBottomStart = useRef(0);
   stateRef.current = state;
@@ -70,15 +103,34 @@ export const App = ({ provider, cwd }: AppProps) => {
   const pending = state.pendingRequests[0] ?? null;
   const questions = useMemo(() => questionsFrom(pending), [pending]);
   const question = questions[questionIndex] ?? null;
-  const wide = size.width >= 108;
+  const wide = size.width >= 78;
   const displayHeight = Math.max(12, size.height);
-  const centerWidth = Math.max(20, wide ? size.width - 64 : size.width - 2);
-  const conversationRows = Math.max(4, Math.floor((displayHeight - 5) * 0.58) - 3);
+  const bodyRows = Math.max(7, displayHeight - 5);
+  const availableWidth = Math.max(40, size.width - (wide ? 1 : 0));
+  const chatWidth = wide
+    ? Math.max(28, Math.floor(availableWidth * (diff ? 1 / 3 : 2 / 3)))
+    : size.width;
+  const sideWidth = wide ? Math.max(28, availableWidth - chatWidth) : 0;
+  const conversationRows = Math.max(4, bodyRows - 3);
   const transcriptLines = useMemo(
-    () => buildTranscriptLines(state.messages, Math.max(16, centerWidth - 4)),
-    [centerWidth, state.messages],
+    () => buildTranscriptLines(state, Math.max(20, chatWidth - 4), collapsed),
+    [chatWidth, collapsed, state],
   );
   const transcript = transcriptViewport(transcriptLines, conversationRows, transcriptOffset);
+  const toggleKeys = useMemo(() => transcriptToggleKeys(transcriptLines), [transcriptLines]);
+  const selectedFile = state.workspaceFiles[gitSelected];
+  const gitCapacity = Math.max(1, bodyRows - 6);
+  const gitListStart = clamp(
+    gitSelected - gitCapacity + 1,
+    0,
+    Math.max(0, state.workspaceFiles.length - gitCapacity),
+  );
+  const diffRows = conversationRows;
+  const diffLines = useMemo(
+    () => buildDiffLines(diff?.value?.text ?? "", Math.max(12, sideWidth - 4)),
+    [diff?.value?.text, sideWidth],
+  );
+  const visibleDiffLines = diffLines.slice(diff?.offset ?? 0, (diff?.offset ?? 0) + diffRows);
 
   useEffect(() => {
     const resize = () => setSize({ width: stdout.columns ?? 120, height: stdout.rows ?? 40 });
@@ -110,9 +162,7 @@ export const App = ({ provider, cwd }: AppProps) => {
     const onEvent = (event: ProviderEvent) => setState((current) => reduceEvent(current, event));
     provider.on("event", onEvent);
     void provider.start().catch((error: unknown) => {
-      setState((current) =>
-        reduceEvent(current, { type: "error", message: errorMessage(error) }),
-      );
+      setState((current) => reduceEvent(current, { type: "error", message: errorMessage(error) }));
     });
     return () => {
       provider.off("event", onEvent);
@@ -120,14 +170,19 @@ export const App = ({ provider, cwd }: AppProps) => {
     };
   }, [provider]);
 
+  const refreshWorkspace = useCallback(async () => {
+    const snapshotCwd = stateRef.current.cwd;
+    const snapshot = await readWorkspaceSnapshot(snapshotCwd);
+    if (stateRef.current.cwd === snapshotCwd) {
+      setState((current) => applyWorkspaceSnapshot(current, snapshot.branch, snapshot.files));
+    }
+  }, []);
+
   useEffect(() => {
     let active = true;
     const refresh = async () => {
-      const snapshotCwd = stateRef.current.cwd;
-      const snapshot = await readWorkspaceSnapshot(snapshotCwd);
-      if (active && stateRef.current.cwd === snapshotCwd) {
-        setState((current) => applyWorkspaceSnapshot(current, snapshot.branch, snapshot.files));
-      }
+      if (!active) return;
+      await refreshWorkspace();
     };
     void refresh();
     const timer = setInterval(() => void refresh(), 2_000);
@@ -135,7 +190,26 @@ export const App = ({ provider, cwd }: AppProps) => {
       active = false;
       clearInterval(timer);
     };
-  }, [cwd]);
+  }, [refreshWorkspace]);
+
+  useEffect(() => {
+    if (!state.threadId) return;
+    let active = true;
+    const sync = async () => {
+      try {
+        await provider.syncThread();
+        if (active) setSyncError(null);
+      } catch (error) {
+        if (active) setSyncError(errorMessage(error));
+      }
+    };
+    void sync();
+    const timer = setInterval(() => void sync(), 1_500);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, [provider, state.threadId]);
 
   useEffect(() => {
     setQuestionIndex(0);
@@ -148,6 +222,12 @@ export const App = ({ provider, cwd }: AppProps) => {
     setTranscriptOffset(0);
     setInput("");
     setCursor(0);
+    setComposerMode("chat");
+    setCollapsed(new Set());
+    setSelectedToggle(null);
+    setDiff(null);
+    setFocus("composer");
+    setSyncError(null);
   }, [state.threadId]);
 
   useEffect(() => {
@@ -157,6 +237,10 @@ export const App = ({ provider, cwd }: AppProps) => {
     }
     priorTranscriptBottomStart.current = transcript.bottomStart;
   }, [transcript.bottomStart, transcriptOffset]);
+
+  useEffect(() => {
+    setGitSelected((selected) => Math.max(0, Math.min(state.workspaceFiles.length - 1, selected)));
+  }, [state.workspaceFiles.length]);
 
   const reportError = (error: unknown) =>
     setState((current) => reduceEvent(current, { type: "error", message: errorMessage(error) }));
@@ -170,10 +254,7 @@ export const App = ({ provider, cwd }: AppProps) => {
 
   const answerQuestion = (answer: string) => {
     if (!pending || pending.kind !== "userInput" || !question) return;
-    const nextAnswers = {
-      ...questionAnswers,
-      [question.id]: { answers: [answer] },
-    };
+    const nextAnswers = { ...questionAnswers, [question.id]: { answers: [answer] } };
     if (questionIndex + 1 < questions.length) {
       setQuestionAnswers(nextAnswers);
       setQuestionIndex((value) => value + 1);
@@ -187,6 +268,21 @@ export const App = ({ provider, cwd }: AppProps) => {
   const submit = () => {
     const text = input.trim();
     if (!text) return;
+    if (composerMode === "commit") {
+      setGitBusy(true);
+      void commitWorkspace(state.cwd, text)
+        .then((output) => {
+          setGitNotice(oneLine(output) || "Commit created");
+          setComposerMode("chat");
+          setInput("");
+          setCursor(0);
+          setFocus("git");
+          return refreshWorkspace();
+        })
+        .catch((error: unknown) => setGitNotice(errorMessage(error)))
+        .finally(() => setGitBusy(false));
+      return;
+    }
     if (pending?.kind === "userInput") {
       answerQuestion(text);
       return;
@@ -195,6 +291,7 @@ export const App = ({ provider, cwd }: AppProps) => {
     setState((current) => addUserMessage(current, text));
     setInput("");
     setCursor(0);
+    setFocus("composer");
     void provider.send(text).catch(reportError);
   };
 
@@ -216,9 +313,7 @@ export const App = ({ provider, cwd }: AppProps) => {
     }
     if (state.activeTurnId) {
       setThreadPicker((current) =>
-        current
-          ? { ...current, error: "Interrupt the active turn before switching threads" }
-          : current,
+        current ? { ...current, error: "Interrupt the active turn before switching threads" } : current,
       );
       return;
     }
@@ -240,6 +335,79 @@ export const App = ({ provider, cwd }: AppProps) => {
     setTranscriptOffset((offset) => Math.min(transcript.maxOffset, Math.max(0, offset + lines)));
   };
 
+  const scrollDiff = (lines: number) => {
+    setDiff((current) =>
+      current
+        ? {
+            ...current,
+            offset: Math.max(0, Math.min(Math.max(0, diffLines.length - diffRows), current.offset + lines)),
+          }
+        : current,
+    );
+  };
+
+  const toggleSection = (key: string) => {
+    setCollapsed((current) => {
+      const next = new Set(current);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+    setSelectedToggle(key);
+  };
+
+  const cycleToggle = () => {
+    if (!toggleKeys.length) return;
+    const currentIndex = selectedToggle ? toggleKeys.indexOf(selectedToggle) : -1;
+    const next = toggleKeys[(currentIndex + 1) % toggleKeys.length] ?? null;
+    setSelectedToggle(next);
+    setFocus("fold");
+    const lineIndex = transcriptLines.findIndex((line) => line.toggleKey === next);
+    if (lineIndex >= 0 && (lineIndex < transcript.start || lineIndex >= transcript.end)) {
+      setTranscriptOffset(Math.max(0, transcript.bottomStart - lineIndex));
+    }
+  };
+
+  const openDiff = (file: WorkspaceFile | undefined) => {
+    if (!file) return;
+    setDiff({ file, value: null, loading: true, error: null, offset: 0 });
+    setFocus("diff");
+    void readWorkspaceDiff(state.cwd, file)
+      .then((value) => setDiff((current) => (current?.file.path === file.path ? { ...current, value, loading: false } : current)))
+      .catch((error: unknown) =>
+        setDiff((current) =>
+          current?.file.path === file.path
+            ? { ...current, loading: false, error: errorMessage(error) }
+            : current,
+        ),
+      );
+  };
+
+  const runGitAction = (action: () => Promise<unknown>, success: string) => {
+    if (gitBusy) return;
+    setGitBusy(true);
+    setGitNotice(null);
+    void action()
+      .then(async () => {
+        setGitNotice(success);
+        await refreshWorkspace();
+      })
+      .catch((error: unknown) => setGitNotice(errorMessage(error)))
+      .finally(() => setGitBusy(false));
+  };
+
+  const toggleSelectedStage = () => {
+    if (!selectedFile) return;
+    const staged = (selectedFile.status[0] ?? " ") !== " " && selectedFile.status !== "??";
+    runGitAction(
+      () =>
+        staged
+          ? unstageWorkspaceFile(state.cwd, selectedFile.path)
+          : stageWorkspaceFile(state.cwd, selectedFile.path),
+      staged ? `Unstaged ${selectedFile.path}` : `Staged ${selectedFile.path}`,
+    );
+  };
+
   useInput((typed, key) => {
     const mouse = parseMouseInput(typed);
     if (mouse) {
@@ -247,59 +415,143 @@ export const App = ({ provider, cwd }: AppProps) => {
         const movement = mouse.wheel === "up" ? -1 : 1;
         setThreadPicker((current) =>
           current
-            ? {
-                ...current,
-                selected: Math.max(
-                  0,
-                  Math.min(current.threads.length - 1, current.selected + movement),
-                ),
-              }
+            ? { ...current, selected: clamp(current.selected + movement, 0, current.threads.length - 1) }
             : current,
         );
-      } else if (mouse.wheel === "up") {
-        scrollTranscript(3);
-      } else if (mouse.wheel === "down") {
-        scrollTranscript(-3);
+        return;
+      }
+      if (mouse.action === "wheel") {
+        const direction = mouse.wheel === "up" ? -3 : 3;
+        if (wide && mouse.x > chatWidth + 1) {
+          if (diff) scrollDiff(direction);
+          else setGitSelected((selected) => clamp(selected + Math.sign(direction), 0, state.workspaceFiles.length - 1));
+        } else {
+          scrollTranscript(-direction);
+        }
+        return;
+      }
+      if (mouse.action === "press" && mouse.button === 0) {
+        if (wide && mouse.x > chatWidth + 1) {
+          if (diff) {
+            if (mouse.y <= 3) {
+              setDiff(null);
+              setFocus("composer");
+            } else {
+              setFocus("diff");
+            }
+          } else {
+            const fileIndex = gitListStart + mouse.y - GIT_FIRST_FILE_Y;
+            if (fileIndex >= 0 && fileIndex < state.workspaceFiles.length) {
+              setGitSelected(fileIndex);
+              openDiff(state.workspaceFiles[fileIndex]);
+            } else {
+              setFocus("git");
+            }
+          }
+        } else {
+          const visibleIndex = mouse.y - BODY_FIRST_CONTENT_Y;
+          const line = transcript.lines[visibleIndex];
+          if (line?.toggleKey) toggleSection(line.toggleKey);
+          else setFocus("chat");
+        }
       }
       return;
     }
+
     if (threadPicker) {
-      if (key.escape || (key.ctrl && typed === "c")) {
-        setThreadPicker(null);
-      } else if (!threadPicker.loading && key.upArrow) {
+      if (key.escape || (key.ctrl && typed === "c")) setThreadPicker(null);
+      else if (!threadPicker.loading && key.upArrow) {
         setThreadPicker((current) =>
-          current ? { ...current, selected: Math.max(0, current.selected - 1) } : current,
+          current ? { ...current, selected: clamp(current.selected - 1, 0, current.threads.length - 1) } : current,
         );
       } else if (!threadPicker.loading && key.downArrow) {
         setThreadPicker((current) =>
-          current
-            ? {
-                ...current,
-                selected: Math.max(0, Math.min(current.threads.length - 1, current.selected + 1)),
-              }
-            : current,
+          current ? { ...current, selected: clamp(current.selected + 1, 0, current.threads.length - 1) } : current,
         );
-      } else if (!threadPicker.loading && key.return) {
-        switchThread(threadPicker.threads[threadPicker.selected]);
-      } else if (!threadPicker.loading && /^[1-9]$/.test(typed)) {
-        switchThread(threadPicker.threads[Number(typed) - 1]);
-      }
+      } else if (!threadPicker.loading && key.return) switchThread(threadPicker.threads[threadPicker.selected]);
+      else if (!threadPicker.loading && /^[1-9]$/.test(typed)) switchThread(threadPicker.threads[Number(typed) - 1]);
       return;
     }
+
     if (key.ctrl && typed === "t") {
       openThreadPicker();
       return;
     }
+    if (key.ctrl && typed === "g" && wide) {
+      setFocus("git");
+      return;
+    }
     if (key.ctrl && typed === "c") {
-      if (state.activeTurnId) {
-        void provider.interrupt().catch(reportError);
-      } else {
+      if (state.activeTurnId) void provider.interrupt().catch(reportError);
+      else {
         provider.close();
         exit();
       }
       return;
     }
 
+    if (composerMode === "commit") {
+      if (key.escape) {
+        setComposerMode("chat");
+        setInput("");
+        setCursor(0);
+        setFocus("git");
+      } else if (key.return) submit();
+      else editInput(typed, key, input, cursor, setInput, setCursor);
+      return;
+    }
+
+    if (pending && pending.kind !== "userInput") {
+      if (typed === "a") answerRequest(pending.id, "accept");
+      else if (typed === "s") answerRequest(pending.id, "acceptForSession");
+      else if (typed === "d") answerRequest(pending.id, "decline");
+      else if (typed === "x") answerRequest(pending.id, "cancel");
+      return;
+    }
+    if (pending?.kind === "userInput" && /^[1-9]$/.test(typed)) {
+      const option = question?.options[Number(typed) - 1];
+      if (option) answerQuestion(option.label);
+      return;
+    }
+
+    if (diff) {
+      if (key.escape || typed === "q") {
+        setDiff(null);
+        setFocus("composer");
+      } else if (key.leftArrow) setFocus("chat");
+      else if (key.rightArrow) setFocus("diff");
+      else if (key.upArrow) focus === "chat" ? scrollTranscript(1) : scrollDiff(-1);
+      else if (key.downArrow) focus === "chat" ? scrollTranscript(-1) : scrollDiff(1);
+      else if (key.pageUp) focus === "chat" ? scrollTranscript(conversationRows) : scrollDiff(-diffRows);
+      else if (key.pageDown) focus === "chat" ? scrollTranscript(-conversationRows) : scrollDiff(diffRows);
+      return;
+    }
+
+    if (focus === "git") {
+      if (key.escape) setFocus("composer");
+      else if (key.upArrow) setGitSelected((selected) => clamp(selected - 1, 0, state.workspaceFiles.length - 1));
+      else if (key.downArrow) setGitSelected((selected) => clamp(selected + 1, 0, state.workspaceFiles.length - 1));
+      else if (key.return) openDiff(selectedFile);
+      else if (typed === "s") toggleSelectedStage();
+      else if (typed === "a") runGitAction(() => stageAllWorkspaceFiles(state.cwd), "Staged all changes");
+      else if (typed === "u") runGitAction(() => unstageAllWorkspaceFiles(state.cwd), "Unstaged all changes");
+      else if (typed === "r") void refreshWorkspace();
+      else if (typed === "c") {
+        setComposerMode("commit");
+        setInput("");
+        setCursor(0);
+      }
+      return;
+    }
+
+    if (key.tab) {
+      cycleToggle();
+      return;
+    }
+    if (focus === "fold" && typed === " " && selectedToggle) {
+      toggleSection(selectedToggle);
+      return;
+    }
     if (key.pageUp) {
       scrollTranscript(Math.max(1, conversationRows - 2));
       return;
@@ -325,74 +577,41 @@ export const App = ({ provider, cwd }: AppProps) => {
       return;
     }
     if (key.escape) {
-      if (state.activeTurnId) void provider.interrupt().catch(reportError);
+      if (focus === "fold" || focus === "chat") setFocus("composer");
+      else if (state.activeTurnId) void provider.interrupt().catch(reportError);
       return;
     }
-
-    if (pending && pending.kind !== "userInput") {
-      if (typed === "a") answerRequest(pending.id, "accept");
-      else if (typed === "s") answerRequest(pending.id, "acceptForSession");
-      else if (typed === "d") answerRequest(pending.id, "decline");
-      else if (typed === "x") answerRequest(pending.id, "cancel");
-      return;
-    }
-
-    if (pending?.kind === "userInput" && /^[1-9]$/.test(typed)) {
-      const option = question?.options[Number(typed) - 1];
-      if (option) answerQuestion(option.label);
-      return;
-    }
-
     if (key.return) {
       submit();
       return;
     }
-    if (key.leftArrow) {
-      setCursor((value) => Math.max(0, value - 1));
-      return;
-    }
-    if (key.rightArrow) {
-      setCursor((value) => Math.min(input.length, value + 1));
-      return;
-    }
-    if (key.backspace || key.delete) {
-      if (cursor > 0) {
-        setInput((value) => `${value.slice(0, cursor - 1)}${value.slice(cursor)}`);
-        setCursor((value) => Math.max(0, value - 1));
-      }
-      return;
-    }
-    if (typed && !key.ctrl && !key.meta) {
-      setInput((value) => `${value.slice(0, cursor)}${typed}${value.slice(cursor)}`);
-      setCursor((value) => value + typed.length);
-    }
+    editInput(typed, key, input, cursor, setInput, setCursor);
   });
 
   return (
     <Box flexDirection="column" width={size.width} height={displayHeight} overflow="hidden">
-      <Header state={state} width={size.width} />
+      <Header state={state} width={size.width} syncError={syncError} />
       {threadPicker ? (
-        <ThreadPicker
-          picker={threadPicker}
-          currentThreadId={state.threadId}
-          height={Math.max(8, displayHeight - 2)}
-        />
+        <ThreadPicker picker={threadPicker} currentThreadId={state.threadId} height={Math.max(8, displayHeight - 2)} />
       ) : (
-        <Box flexGrow={1} flexBasis={0} minHeight={0} overflow="hidden" flexDirection="row" gap={1}>
-          {wide ? (
-            <Box width={28} minHeight={0} overflow="hidden" flexDirection="column">
-              <PlanPanel state={state} />
-              <ReasoningPanel state={state} />
-            </Box>
-          ) : null}
-          <Box flexGrow={1} flexBasis={0} minHeight={0} overflow="hidden" flexDirection="column">
-            <ConversationPanel transcript={transcript} />
-            <ActivityPanel state={state} width={centerWidth} />
+        <Box flexGrow={1} flexBasis={0} minHeight={0} overflow="hidden" flexDirection="row" gap={wide ? 1 : 0}>
+          <Box width={chatWidth} minHeight={0} overflow="hidden">
+            <ConversationPanel transcript={transcript} selectedToggle={selectedToggle} focused={focus === "chat" || focus === "fold"} />
           </Box>
           {wide ? (
-            <Box width={33} minHeight={0} overflow="hidden" flexDirection="column">
-              <WorkspacePanel state={state} />
-              <EvidencePanel state={state} />
+            <Box width={sideWidth} minHeight={0} overflow="hidden">
+              {diff ? (
+                <DiffPanel diff={diff} lines={visibleDiffLines} start={diff.offset} total={diffLines.length} focused={focus === "diff"} />
+              ) : (
+                <GitPanel
+                  state={state}
+                  selected={gitSelected}
+                  height={bodyRows}
+                  focused={focus === "git"}
+                  busy={gitBusy}
+                  notice={gitNotice}
+                />
+              )}
             </Box>
           ) : null}
         </Box>
@@ -407,74 +626,68 @@ export const App = ({ provider, cwd }: AppProps) => {
           input={input}
           cursor={cursor}
           width={size.width}
+          mode={composerMode}
+          busy={gitBusy}
         />
       )}
-      <Text dimColor>
-        {threadPicker
-          ? "↑/↓ select · Enter resume · 1–9 quick select · Esc close"
-          : `${state.activeTurnId ? "Esc/Ctrl-C interrupt" : "Ctrl-C exit"} · Enter ${state.activeTurnId ? "steer" : "send"} · ↑/↓ or wheel scroll · PgUp/PgDn page · Ctrl-T threads`}
+      <Text dimColor wrap="truncate">
+        {footerText(threadPicker, state, diff, focus)}
       </Text>
     </Box>
   );
 };
 
-const Header = ({ state, width }: { state: CockpitState; width: number }) => {
+const Header = ({ state, width, syncError }: { state: CockpitState; width: number; syncError: string | null }) => {
   const usage = state.tokenUsage;
-  const context =
-    usage?.contextWindow && usage.contextWindow > 0
-      ? `${Math.min(100, Math.round((usage.used / usage.contextWindow) * 100))}% ctx`
-      : "ctx —";
+  const context = usage?.contextWindow && usage.contextWindow > 0
+    ? `${Math.min(100, Math.round((usage.used / usage.contextWindow) * 100))}% ctx`
+    : "ctx —";
   const running = state.turnStatus === "inProgress";
   const status = running ? "● RUNNING" : state.turnStatus === "connecting" ? "◌ CONNECTING" : "○ IDLE";
-  const line = [
+  const synced = state.transport === "shared"
+    ? syncError
+      ? "sync error"
+      : state.lastSyncedAt
+        ? "cloud synced"
+        : "shared ready"
+    : state.transport === "private"
+      ? "private"
+      : "connecting";
+  const value = [
     "AGENT COCKPIT",
     "Codex",
     state.model,
     state.workspaceBranch || workspaceName(state.cwd),
     `${state.workspaceFiles.length} changed`,
     context,
-    state.transport === "shared" ? "shared daemon" : state.transport === "private" ? "private" : "connecting",
+    synced,
   ].join("  │  ");
   return (
     <Box width={width}>
-      <Text bold color="cyan" wrap="truncate-end">
-        {line}  │  <Text color={running ? "yellow" : state.turnStatus === "connecting" ? "cyan" : "green"}>{status}</Text>
+      <Text bold color="cyan" wrap="truncate">
+        {value}  │  <Text color={running ? "yellow" : state.turnStatus === "connecting" ? "cyan" : "green"}>{status}</Text>
       </Text>
     </Box>
   );
 };
 
-const PlanPanel = ({ state }: { state: CockpitState }) => (
-  <Panel title={`PLAN ${state.plan.filter((step) => step.status === "completed").length}/${state.plan.length}`} flexGrow={2}>
-    {state.plan.length ? (
-      state.plan.slice(0, 10).map((step, index) => (
-        <Text key={`${step.step}-${index}`} color={planColor(step.status)} wrap="truncate-end">
-          {planGlyph(step.status)} {step.step}
-        </Text>
-      ))
-    ) : (
-      <Text dimColor>No shared plan yet</Text>
-    )}
-  </Panel>
-);
-
-const ReasoningPanel = ({ state }: { state: CockpitState }) => (
-  <Panel title="REASONING SUMMARY" flexGrow={1}>
-    <Text dimColor={!state.reasoning} wrap="wrap">
-      {clip(state.reasoning || "Waiting for a model-provided summary", 180)}
-    </Text>
-  </Panel>
-);
-
-export const ConversationPanel = ({ transcript }: { transcript: TranscriptViewport }) => {
-  const position = transcript.total
-    ? `${transcript.start + 1}–${transcript.end}/${transcript.total}`
-    : "empty";
+export const ConversationPanel = ({
+  transcript,
+  selectedToggle,
+  focused,
+}: {
+  transcript: TranscriptViewport;
+  selectedToggle: string | null;
+  focused: boolean;
+}) => {
+  const position = transcript.total ? `${transcript.start + 1}–${transcript.end}/${transcript.total}` : "empty";
   const scroll = `${transcript.start > 0 ? "↑ older" : ""}${transcript.start > 0 && transcript.end < transcript.total ? " · " : ""}${transcript.end < transcript.total ? "↓ newer" : ""}`;
   return (
-    <Panel title={`CONVERSATION ${position}${scroll ? ` · ${scroll}` : ""}`} flexGrow={3}>
+    <Panel title={`THREAD ${position}${scroll ? ` · ${scroll}` : ""}`} borderColor={focused ? "cyan" : "gray"}>
       {transcript.lines.length ? (
-        transcript.lines.map((line) => <TranscriptRow key={line.id} line={line} />)
+        transcript.lines.map((line) => (
+          <TranscriptRow key={line.id} line={line} selected={line.toggleKey === selectedToggle} />
+        ))
       ) : (
         <Text dimColor>Type a request below to begin.</Text>
       )}
@@ -482,94 +695,95 @@ export const ConversationPanel = ({ transcript }: { transcript: TranscriptViewpo
   );
 };
 
-const TranscriptRow = ({ line }: { line: TranscriptLine }) => {
-  const user = line.role === "user";
-  const color = user ? "#ffb454" : "#59c2ff";
+const TranscriptRow = ({ line, selected }: { line: TranscriptLine; selected: boolean }) => {
+  const colors = toneColors(line.tone);
   if (line.kind !== "content") {
     return (
-      <Text bold color={color} wrap="truncate-end">
+      <Text bold={line.kind === "section"} color={colors.accent} {...(selected ? { backgroundColor: "#2d344d" } : {})} wrap="truncate">
         {line.text}
       </Text>
     );
   }
   return (
-    <Box
-      width="100%"
-      minHeight={1}
-      backgroundColor={user ? "#35220f" : "#10283a"}
-      overflow="hidden"
-    >
-      <Text color={color}>│ </Text>
-      <Text color={user ? "#fff0d2" : "#e4f4ff"} wrap="truncate-end">{line.text}</Text>
+    <Box width="100%" minHeight={1} backgroundColor={colors.background} overflow="hidden">
+      <Text color={colors.text} wrap="truncate">{line.text}</Text>
     </Box>
   );
 };
 
-const ActivityPanel = ({ state, width }: { state: CockpitState; width: number }) => (
-  <Panel title="ACTIVITY" flexGrow={2}>
-    {state.activities.length ? (
-      state.activities.slice(-7).map((activity) => (
-        <ActivityLine key={activity.id} activity={activity} width={width} />
-      ))
-    ) : (
-      <Text dimColor>No tool activity yet</Text>
-    )}
-  </Panel>
-);
-
-const ActivityLine = ({ activity, width }: { activity: Activity; width: number }) => {
-  const outputLine = activity.output.trim().split("\n").at(-1) ?? "";
-  const detail = outputLine || activity.detail;
-  const duration = activity.durationMs === null ? "" : ` ${formatDuration(activity.durationMs)}`;
+const GitPanel = ({
+  state,
+  selected,
+  height,
+  focused,
+  busy,
+  notice,
+}: {
+  state: CockpitState;
+  selected: number;
+  height: number;
+  focused: boolean;
+  busy: boolean;
+  notice: string | null;
+}) => {
+  const capacity = Math.max(1, height - 6);
+  const start = clamp(selected - capacity + 1, 0, Math.max(0, state.workspaceFiles.length - capacity));
+  const visible = state.workspaceFiles.slice(start, start + capacity);
   return (
-    <Text color={activityColor(activity)} wrap="truncate-end">
-      {activityGlyph(activity)} {clip(activity.label, Math.max(18, Math.floor(width * 0.55)))}
-      {duration}
-      {detail ? <Text dimColor> — {clip(detail, Math.max(12, Math.floor(width * 0.35)))}</Text> : null}
-    </Text>
+    <Panel title={`GIT · ${state.workspaceBranch || "not a repository"}`} borderColor={focused ? "cyan" : "gray"}>
+      <Text dimColor wrap="truncate">↵ diff · s stage · a all · u clear · c commit</Text>
+      {state.workspaceFiles.length ? visible.map((file, index) => {
+        const absoluteIndex = start + index;
+        const active = absoluteIndex === selected;
+        return (
+          <Text key={`${file.status}-${file.path}`} bold={active} color={gitColor(file.status)} {...(active ? { backgroundColor: "#26354b" } : {})} wrap="truncate">
+            {active ? "›" : " "} {file.status} {file.path}
+          </Text>
+        );
+      }) : <Text color="green">✓ Clean worktree</Text>}
+      {busy ? <Text color="cyan">● Git operation running</Text> : null}
+      {notice ? <Text color={notice.toLowerCase().includes("error") ? "red" : "yellow"} wrap="truncate">{notice}</Text> : null}
+      {state.warnings.slice(-2).map((warning, index) => <Text key={`${warning}-${index}`} color="yellow" wrap="truncate">! {warning}</Text>)}
+    </Panel>
   );
 };
 
-const WorkspacePanel = ({ state }: { state: CockpitState }) => (
-  <Panel title={`WORKSPACE ${state.diff.additions ? `+${state.diff.additions}` : ""}${state.diff.deletions ? ` -${state.diff.deletions}` : ""}`} flexGrow={2}>
-    <Text bold>{state.workspaceBranch || "not a Git repository"}</Text>
-    {state.workspaceFiles.length ? (
-      state.workspaceFiles.slice(0, 10).map((file) => (
-        <Text key={`${file.status}-${file.path}`} wrap="truncate-end">
-          <Text color={gitColor(file.status)}>{file.status.padEnd(2)}</Text> {file.path}
-        </Text>
-      ))
-    ) : (
-      <Text dimColor>Clean worktree</Text>
-    )}
+const DiffPanel = ({
+  diff,
+  lines,
+  start,
+  total,
+  focused,
+}: {
+  diff: DiffState;
+  lines: string[];
+  start: number;
+  total: number;
+  focused: boolean;
+}) => (
+  <Panel
+    title={`[x] DIFF · ${diff.file.path}${diff.value ? ` · +${diff.value.additions} -${diff.value.deletions}` : ""} · ${total ? `${start + 1}–${Math.min(total, start + lines.length)}/${total}` : "empty"}`}
+    borderColor={focused ? "cyan" : "gray"}
+  >
+    {diff.loading ? <Text color="cyan">Loading complete diff…</Text> : null}
+    {diff.error ? <Text color="red">{diff.error}</Text> : null}
+    {!diff.loading && !diff.error
+      ? lines.map((line, index) => <DiffLine key={`${start + index}-${line}`} value={line} />)
+      : null}
   </Panel>
 );
 
-const EvidencePanel = ({ state }: { state: CockpitState }) => {
-  const commands = state.activities.filter((activity) => activity.kind === "command");
-  const passed = commands.filter(
-    (activity) => activity.status === "completed" && activity.exitCode === 0,
-  ).length;
-  const failed = commands.filter(
-    (activity) => activity.status === "failed" || (activity.exitCode !== null && activity.exitCode !== 0),
-  ).length;
-  return (
-    <Panel title="EVIDENCE" flexGrow={1}>
-      <Text color={state.workspaceFiles.length ? "yellow" : "green"}>
-        {state.workspaceFiles.length ? "~" : "✓"} worktree {state.workspaceFiles.length ? `${state.workspaceFiles.length} changed` : "clean"}
-      </Text>
-      <Text color={passed ? "green" : "gray"}>✓ commands {passed} passed</Text>
-      <Text color={failed ? "red" : "gray"}>! commands {failed} failed</Text>
-      <Text color={state.pendingRequests.length ? "yellow" : "gray"}>
-        ? decisions {state.pendingRequests.length} pending
-      </Text>
-      {state.warnings.slice(-2).map((warning, index) => (
-        <Text key={`${warning}-${index}`} color="yellow" wrap="truncate-end">
-          ! {warning}
-        </Text>
-      ))}
-    </Panel>
-  );
+const DiffLine = ({ value }: { value: string }) => {
+  const color = value.startsWith("+") && !value.startsWith("+++")
+    ? "green"
+    : value.startsWith("-") && !value.startsWith("---")
+      ? "red"
+      : value.startsWith("@@")
+        ? "magenta"
+        : value.startsWith("diff ") || value.startsWith("+++") || value.startsWith("---")
+          ? "cyan"
+          : "white";
+  return <Text color={color} wrap="truncate">{value || " "}</Text>;
 };
 
 interface PromptAreaProps {
@@ -581,108 +795,58 @@ interface PromptAreaProps {
   input: string;
   cursor: number;
   width: number;
+  mode: ComposerMode;
+  busy: boolean;
 }
 
-const PromptArea = ({
-  state,
-  pending,
-  question,
-  questionIndex,
-  questionCount,
-  input,
-  cursor,
-  width,
-}: PromptAreaProps) => {
+const PromptArea = ({ state, pending, question, questionIndex, questionCount, input, cursor, width, mode, busy }: PromptAreaProps) => {
   if (pending && pending.kind !== "userInput") {
     return (
       <Box borderStyle="round" borderColor="yellow" paddingX={1} flexDirection="column" width={width}>
-        <Text bold color="yellow">
-          {pending.title}
-        </Text>
-        <Text wrap="truncate-end">{pending.detail}</Text>
-        <Text>
-          <Text bold color="green">[a]</Text> allow once  <Text bold color="green">[s]</Text> allow session  <Text bold color="red">[d]</Text> decline  <Text bold>[x]</Text> cancel
-        </Text>
+        <Text bold color="yellow">{pending.title}</Text>
+        <Text wrap="truncate">{pending.detail}</Text>
+        <Text><Text bold color="green">[a]</Text> allow once  <Text bold color="green">[s]</Text> allow session  <Text bold color="red">[d]</Text> decline  <Text bold>[x]</Text> cancel</Text>
       </Box>
     );
   }
   if (pending?.kind === "userInput" && question) {
     return (
       <Box borderStyle="round" borderColor="yellow" paddingX={1} flexDirection="column" width={width}>
-        <Text bold color="yellow">
-          {question.header} ({questionIndex + 1}/{questionCount})
-        </Text>
+        <Text bold color="yellow">{question.header} ({questionIndex + 1}/{questionCount})</Text>
         <Text>{question.question}</Text>
         {question.options.slice(0, 9).map((option, index) => (
-          <Text key={option.label}>
-            <Text bold color="cyan">[{index + 1}] {option.label}</Text>
-            <Text dimColor> — {option.description}</Text>
-          </Text>
+          <Text key={option.label}><Text bold color="cyan">[{index + 1}] {option.label}</Text><Text dimColor> — {option.description}</Text></Text>
         ))}
-        <Text>
-          <Text bold>&gt; </Text>
-          {renderInput(input, cursor, question.isSecret)}
-        </Text>
+        <Text><Text bold>&gt; </Text>{renderInput(input, cursor, question.isSecret)}</Text>
       </Box>
     );
   }
+  const committing = mode === "commit";
   return (
-    <Box borderStyle="round" borderColor={state.activeTurnId ? "cyan" : "gray"} paddingX={1} width={width}>
-      <Text bold color={state.threadId ? "green" : "yellow"}>
-        {state.activeTurnId ? "steer" : "prompt"} ›{" "}
+    <Box borderStyle="round" borderColor={committing ? "yellow" : state.activeTurnId ? "cyan" : "gray"} paddingX={1} width={width}>
+      <Text bold color={committing ? "yellow" : state.threadId ? "green" : "yellow"}>
+        {committing ? "commit" : state.activeTurnId ? "steer" : "prompt"} ›{" "}
       </Text>
       <Text>{renderInput(input, cursor, false)}</Text>
       {!state.threadId ? <Text dimColor> connecting…</Text> : null}
+      {busy ? <Text dimColor> working…</Text> : null}
     </Box>
   );
 };
 
-const Panel = ({
-  title,
-  children,
-  flexGrow,
-}: {
-  title: string;
-  children: ReactNode;
-  flexGrow?: number;
-}) => (
-  <Box
-    borderStyle="round"
-    borderColor="gray"
-    paddingX={1}
-    flexDirection="column"
-    flexGrow={flexGrow}
-    flexBasis={0}
-    flexShrink={1}
-    minHeight={0}
-    overflow="hidden"
-  >
-    <Box flexShrink={0}>
-      <Text bold color="blue">
-        {title}
-      </Text>
-    </Box>
+const Panel = ({ title, children, borderColor = "gray" }: { title: string; children: ReactNode; borderColor?: string }) => (
+  <Box borderStyle="round" borderColor={borderColor} paddingX={1} flexDirection="column" flexGrow={1} flexBasis={0} flexShrink={1} minHeight={0} overflow="hidden">
+    <Box flexShrink={0}><Text bold color="blue" wrap="truncate">{title}</Text></Box>
     {children}
   </Box>
 );
 
-const ThreadPicker = ({
-  picker,
-  currentThreadId,
-  height,
-}: {
-  picker: ThreadPickerState;
-  currentThreadId: string | null;
-  height: number;
-}) => {
+const ThreadPicker = ({ picker, currentThreadId, height }: { picker: ThreadPickerState; currentThreadId: string | null; height: number }) => {
   const capacity = Math.max(1, Math.floor((height - 4) / 2));
-  const start = Math.min(
-    Math.max(0, picker.selected - capacity + 1),
-    Math.max(0, picker.threads.length - capacity),
-  );
+  const start = Math.min(Math.max(0, picker.selected - capacity + 1), Math.max(0, picker.threads.length - capacity));
   const visible = picker.threads.slice(start, start + capacity);
   return (
-    <Panel title="THREADS · recent across workspaces" flexGrow={1}>
+    <Panel title="THREADS · recent across workspaces">
       {picker.loading ? <Text color="cyan">Loading native Codex threads…</Text> : null}
       {picker.error ? <Text color="red">{picker.error}</Text> : null}
       {!picker.loading && !picker.error && !visible.length ? <Text dimColor>No threads found.</Text> : null}
@@ -693,19 +857,10 @@ const ThreadPicker = ({
         const running = thread.status === "active";
         return (
           <Box key={thread.id} flexDirection="column" minHeight={2} overflow="hidden">
-            <Text
-              bold={selected}
-              color={selected ? "cyan" : current ? "green" : "white"}
-              {...(selected ? { backgroundColor: "#173149" } : {})}
-              wrap="truncate-end"
-            >
-              {selected ? "›" : " "} {absoluteIndex < 9 ? `${absoluteIndex + 1} ` : "  "}
-              {thread.isPinned ? "◆ " : ""}{workspaceName(thread.cwd)} · {oneLine(thread.name || thread.preview || "Untitled thread")}
-              {current ? " · current" : ""}{running ? " · ● running" : ""}
+            <Text bold={selected} color={selected ? "cyan" : current ? "green" : "white"} {...(selected ? { backgroundColor: "#173149" } : {})} wrap="truncate">
+              {selected ? "›" : " "} {absoluteIndex < 9 ? `${absoluteIndex + 1} ` : "  "}{thread.isPinned ? "◆ " : ""}{workspaceName(thread.cwd)} · {oneLine(thread.name || thread.preview || "Untitled thread")}{current ? " · current" : ""}{running ? " · ● running" : ""}
             </Text>
-            <Text dimColor wrap="truncate-end">
-                {oneLine(thread.preview || thread.id)} · {relativeTime(thread.updatedAt)}
-            </Text>
+            <Text dimColor wrap="truncate">{oneLine(thread.preview || thread.id)} · {relativeTime(thread.updatedAt)}</Text>
           </Box>
         );
       })}
@@ -726,13 +881,31 @@ const questionsFrom = (request: PendingRequest | null): Question[] => {
       isSecret: question.isSecret === true,
       options: rawOptions.map((option) => {
         const value = record(option);
-        return {
-          label: String(value.label ?? "Option"),
-          description: String(value.description ?? ""),
-        };
+        return { label: String(value.label ?? "Option"), description: String(value.description ?? "") };
       }),
     };
   });
+};
+
+const editInput = (
+  typed: string,
+  key: { leftArrow: boolean; rightArrow: boolean; backspace: boolean; delete: boolean; ctrl: boolean; meta: boolean },
+  input: string,
+  cursor: number,
+  setInput: (value: string | ((prior: string) => string)) => void,
+  setCursor: (value: number | ((prior: number) => number)) => void,
+) => {
+  if (key.leftArrow) setCursor((value) => Math.max(0, value - 1));
+  else if (key.rightArrow) setCursor((value) => Math.min(input.length, value + 1));
+  else if (key.backspace || key.delete) {
+    if (cursor > 0) {
+      setInput((value) => `${value.slice(0, cursor - 1)}${value.slice(cursor)}`);
+      setCursor((value) => Math.max(0, value - 1));
+    }
+  } else if (typed && !key.ctrl && !key.meta) {
+    setInput((value) => `${value.slice(0, cursor)}${typed}${value.slice(cursor)}`);
+    setCursor((value) => value + typed.length);
+  }
 };
 
 const renderInput = (value: string, cursor: number, secret: boolean): string => {
@@ -740,23 +913,36 @@ const renderInput = (value: string, cursor: number, secret: boolean): string => 
   return `${visible.slice(0, cursor)}█${visible.slice(cursor)}`;
 };
 
-const planGlyph = (status: string) => (status === "completed" ? "✓" : status === "inProgress" ? "●" : "○");
-const planColor = (status: string) => (status === "completed" ? "green" : status === "inProgress" ? "cyan" : "gray");
-const activityGlyph = (activity: Activity) => {
-  if (activity.status === "failed" || (activity.exitCode !== null && activity.exitCode !== 0)) return "✗";
-  if (activity.status === "completed") return "✓";
-  if (activity.status === "declined") return "⊘";
-  return "●";
+const toneColors = (tone: TranscriptTone): { accent: string; background: string; text: string } => {
+  if (tone === "user") return { accent: "#ffb454", background: "#35220f", text: "#fff0d2" };
+  if (tone === "assistant") return { accent: "#59c2ff", background: "#10283a", text: "#e4f4ff" };
+  if (tone === "plan") return { accent: "#c792ea", background: "#251b33", text: "#f1ddff" };
+  if (tone === "reasoning") return { accent: "#ffd166", background: "#302710", text: "#fff2bf" };
+  if (tone === "activity") return { accent: "#78dba9", background: "#132b22", text: "#ddffed" };
+  return { accent: "gray", background: "#1d1d29", text: "white" };
 };
-const activityColor = (activity: Activity) => {
-  if (activity.status === "failed" || (activity.exitCode !== null && activity.exitCode !== 0)) return "red";
-  if (activity.status === "completed") return "green";
-  if (activity.status === "declined") return "gray";
-  return "cyan";
+
+const buildDiffLines = (value: string, width: number): string[] =>
+  value.replaceAll("\r\n", "\n").replaceAll("\r", "\n").split("\n").flatMap((line) => wrapText(line, width));
+
+const gitColor = (status: string): string =>
+  status === "??" || status.includes("A") ? "green" : status.includes("D") ? "red" : "yellow";
+
+const footerText = (
+  picker: ThreadPickerState | null,
+  state: CockpitState,
+  diff: DiffState | null,
+  focus: Focus,
+): string => {
+  if (picker) return "↑/↓ select · Enter resume · 1–9 quick select · Esc close";
+  if (diff) return `← chat / → diff · ↑/↓ scroll ${focus} · PgUp/PgDn page · Esc/q close diff`;
+  if (focus === "git") return "↑/↓ select · Enter diff · s stage toggle · a stage all · u unstage all · c commit · Esc chat";
+  return `${state.activeTurnId ? "Esc/Ctrl-C interrupt" : "Ctrl-C exit"} · Enter ${state.activeTurnId ? "steer" : "send"} · wheel/↑↓ scroll · Tab folds · Ctrl-G git · Ctrl-T threads`;
 };
-const gitColor = (status: string) => (status === "?" || status === "A" ? "green" : status === "D" ? "red" : "yellow");
-const clip = (value: string, length: number) => (value.length > length ? `${value.slice(0, Math.max(0, length - 1))}…` : value);
-const formatDuration = (milliseconds: number) => (milliseconds < 1_000 ? `${milliseconds}ms` : `${(milliseconds / 1_000).toFixed(1)}s`);
+
+const clamp = (value: number, minimum: number, maximum: number): number =>
+  Math.max(minimum, Math.min(Math.max(minimum, maximum), value));
+
 const relativeTime = (timestampSeconds: number): string => {
   const elapsed = Math.max(0, Math.floor(Date.now() / 1_000) - timestampSeconds);
   if (elapsed < 60) return "now";
@@ -764,7 +950,8 @@ const relativeTime = (timestampSeconds: number): string => {
   if (elapsed < 86_400) return `${Math.floor(elapsed / 3_600)}h ago`;
   return `${Math.floor(elapsed / 86_400)}d ago`;
 };
+
 const oneLine = (value: string): string => value.replaceAll(/\s+/gu, " ").trim();
 const record = (value: unknown): Record<string, unknown> =>
   typeof value === "object" && value !== null ? (value as Record<string, unknown>) : {};
-const errorMessage = (error: unknown) => (error instanceof Error ? error.message : String(error));
+const errorMessage = (error: unknown): string => error instanceof Error ? error.message : String(error);
