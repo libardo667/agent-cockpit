@@ -28,7 +28,7 @@
     "@types/ws": "^8.18.1",
     "tsx": "^4.23.4",
     "typescript": "^7.0.2",
-    "vitest": "^4.1.12"
+    "vitest": "^5.1.2"
   },
   "description": "Terminal cockpit for running Codex and Claude Code sessions side by side"
 }
