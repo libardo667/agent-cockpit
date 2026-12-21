@@ -1,8 +1,10 @@
 # Agent Cockpit
 
-One terminal, many coding agents. Run Codex and Claude Code sessions side by
-side, watch each turn as a nested tree instead of a scrolling event log, and
-drive your Git workspace without leaving the cockpit.
+Agent Cockpit brings Codex and Claude Code sessions into one terminal.<br>
+For developers switching between agents, each approval stays with its own request.<br>
+With Node 22.12+, try `npm ci && npm test -- tests/request-ownership.test.ts` without a provider account.
+
+## Run the cockpit
 
 ```bash
 npm ci
@@ -23,11 +25,20 @@ questionnaire. Finishing a turn retires its outstanding approvals. A failed
 thread switch leaves the original request available. Requests without an
 identifiable owner produce a warning and remain unanswered.
 
-Run `npm test -- tests/request-ownership.test.ts` with Node 22 or newer after
+Run `npm test -- tests/request-ownership.test.ts` with Node 22.12 or newer after
 `npm ci`. The tests render the terminal, send keystrokes and mouse input and
 inspect replies on simulated transports. They need no account. Native permission
 checks remain with the connected provider. The tests do not establish that a live
 provider will deliver every notification in order.
+
+## How it was built
+
+I’m Levi Banks. I set the design and the rule that an approval must stay
+with the request a person saw. Coding agents wrote most of the code. I used
+Codex to integrate concurrent sessions and test request ownership.
+Second opinions came from private agent sessions. The public
+[ownership tests](tests/request-ownership.test.ts) exercise what happens
+when requests overlap or a session changes while a decision is pending.
 
 ## Sessions
 
