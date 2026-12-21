@@ -1,5 +1,16 @@
 import type { EventEmitter } from "node:events";
 
+import type {
+  AgentKind,
+  EffortOption,
+  NodeKind,
+  NodeStatus,
+  PlanStep,
+  RateLimits,
+  TokenUsage,
+  ToolKind,
+} from "../state/model.js";
+
 export type RequestId = number | string;
 
 export interface RpcRequest {
@@ -21,45 +32,39 @@ export interface RpcTransport extends Pick<EventEmitter, "on"> {
   close(error?: Error): void;
 }
 
-export type PlanStatus = "pending" | "inProgress" | "completed";
-
-export interface PlanStep {
-  step: string;
-  status: PlanStatus;
-}
-
-export interface RawItem {
+/**
+ * A create-or-update for one transcript node. Providers translate their native
+ * protocol into these; the tree shape, ordering, and memory bounds are decided
+ * once in the session model rather than per provider.
+ *
+ * `parentId` is the provider's chance to express real nesting it already knows
+ * about — a tool result under its call, a subagent's work under the Task that
+ * spawned it. When it is omitted the model infers a parent from the turn's
+ * current context.
+ */
+export interface NodeInput {
   id: string;
-  type: string;
-  turnId?: string;
-  status?: string;
-  text?: string;
-  phase?: string;
-  command?: string;
-  cwd?: string;
-  aggregatedOutput?: string;
+  kind: NodeKind;
+  turnId?: string | null;
+  parentId?: string | null;
+  label?: string;
+  detail?: string;
+  /** Authoritative full body; replaces whatever was there. */
+  body?: string;
+  /** Streamed fragment appended to the body. */
+  appendBody?: string;
+  status?: NodeStatus;
+  toolKind?: ToolKind;
   exitCode?: number | null;
   durationMs?: number | null;
-  changes?: Array<{ path: string; kind: string; diff?: string }>;
-  server?: string;
-  tool?: string;
-  query?: string;
-  summary?: string[];
-  content?: unknown[];
-  senderThreadId?: string;
-  receiverThreadId?: string;
-  newThreadId?: string;
-  [key: string]: unknown;
+  collapsedByDefault?: boolean;
 }
 
-export interface AgentThreadSummary {
+export interface HistoryTurn {
   id: string;
-  name: string | null;
-  preview: string;
-  cwd: string;
-  updatedAt: number;
-  status: string;
-  isPinned: boolean;
+  status: NodeStatus;
+  title?: string;
+  inputs: NodeInput[];
 }
 
 export type PendingRequestKind =
@@ -76,28 +81,14 @@ export interface PendingRequest {
   raw: Record<string, unknown>;
 }
 
-export interface TokenUsage {
-  used: number;
-  contextWindow: number | null;
-}
-
-export interface RateLimitWindow {
-  usedPercent: number;
-  windowDurationMins: number | null;
-  resetsAt: number | null;
-}
-
-export interface RateLimits {
-  limitId: string | null;
-  limitName: string | null;
-  primary: RateLimitWindow | null;
-  secondary: RateLimitWindow | null;
-  planType: string | null;
-}
-
-export interface ReasoningEffortOption {
-  value: string;
-  description: string;
+export interface AgentThreadSummary {
+  id: string;
+  name: string | null;
+  preview: string;
+  cwd: string;
+  updatedAt: number;
+  status: string;
+  isPinned: boolean;
 }
 
 export type ProviderEvent =
@@ -109,38 +100,54 @@ export type ProviderEvent =
       approvalPolicy: string;
       sandbox: string;
       reasoningEffort: string | null;
-      transport?: "shared" | "private";
+      transport?: string;
+      resumed?: boolean;
     }
-  | { type: "history.loaded"; items: RawItem[] }
+  | { type: "session.location.updated"; threadId: string; cwd: string }
+  | { type: "turn.started"; turnId: string; title?: string }
+  | { type: "turn.completed"; turnId: string; status: NodeStatus; error?: string }
+  | { type: "node"; input: NodeInput }
+  /**
+   * Authoritative turn contents. `replace` discards the existing transcript
+   * first (thread resume); otherwise each turn is reconciled in place, which
+   * is how a persisted read converges with what the live stream already built.
+   */
   | {
-      type: "history.synced";
-      items: RawItem[];
-      activeTurnId: string | null;
-      status: string;
-      syncedAt: number;
+      type: "history";
+      turns: HistoryTurn[];
+      activeTurnId?: string | null;
+      replace?: boolean;
     }
-  | { type: "turn.started"; turnId: string }
-  | { type: "turn.completed"; turnId: string; status: string; error?: string }
   | { type: "plan.updated"; steps: PlanStep[]; explanation?: string; turnId?: string }
   | { type: "diff.updated"; diff: string }
-  | { type: "item.started"; item: RawItem; turnId?: string }
-  | { type: "item.completed"; item: RawItem; turnId?: string }
-  | { type: "item.output"; itemId: string; delta: string; turnId?: string }
-  | { type: "plan.delta"; itemId: string; delta: string; turnId?: string }
-  | { type: "message.delta"; itemId: string; delta: string; phase?: string; turnId?: string }
-  | { type: "reasoning.delta"; itemId: string; delta: string; turnId?: string }
-  | { type: "reasoning.part"; itemId: string; turnId?: string }
   | { type: "request.received"; request: PendingRequest }
   | { type: "request.resolved"; requestId: RequestId }
   | { type: "token.updated"; usage: TokenUsage }
   | { type: "rateLimits.updated"; rateLimits: RateLimits }
-  | { type: "effort.options"; options: ReasoningEffortOption[] }
+  | { type: "effort.options"; options: EffortOption[] }
   | { type: "settings.updated"; model: string; reasoningEffort: string | null }
+  | { type: "cost.updated"; totalUsd: number }
+  | { type: "permissionMode.updated"; mode: string }
+  | { type: "synced"; at: number }
   | { type: "warning"; message: string }
   | { type: "error"; message: string }
   | { type: "transport.closed"; message: string };
 
+export interface ProviderCapabilities {
+  kind: AgentKind;
+  /** Reasoning-effort levels can be chosen at runtime. */
+  reasoningEffort: boolean;
+  /** Past threads can be listed and resumed. */
+  threads: boolean;
+  /** Permission modes this agent accepts, empty when it has none. */
+  permissionModes: string[];
+  /** Turn interruption is supported. */
+  interrupt: boolean;
+}
+
 export interface AgentProvider extends EventEmitter {
+  readonly kind: AgentKind;
+  readonly capabilities: ProviderCapabilities;
   start(): Promise<void>;
   send(text: string): Promise<void>;
   interrupt(): Promise<void>;
@@ -149,6 +156,7 @@ export interface AgentProvider extends EventEmitter {
   syncThread(): Promise<void>;
   refreshStatus(): Promise<void>;
   setReasoningEffort(effort: string): void;
+  setPermissionMode(mode: string): Promise<void>;
   resolveRequest(id: RequestId, decision: unknown): void;
   close(): void;
 }

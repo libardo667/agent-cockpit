@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -13,6 +13,8 @@ import {
   readWorkspaceSnapshot,
   stageWorkspaceFile,
   unstageWorkspaceFile,
+  stageAllWorkspaceFiles,
+  unstageAllWorkspaceFiles,
 } from "../src/workspace/git.js";
 
 const execFileAsync = promisify(execFile);
@@ -76,4 +78,49 @@ describe("parseGitStatus", () => {
       await rm(directory, { recursive: true, force: true });
     }
   });
+});
+
+it("stages only the exact selected filename, including git pathspec characters", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "cockpit-literal-"));
+  try {
+    await execFileAsync("git", ["init", "-q"], { cwd });
+    const literal = "note[1].txt";
+    for (const name of [literal, "note1.txt", "a -> b.txt", "ñ.txt"]) {
+      await writeFile(join(cwd, name), "evidence\n");
+    }
+    const before = await readWorkspaceSnapshot(cwd);
+    expect(before.files.map((file) => file.path)).toEqual(expect.arrayContaining(["a -> b.txt", "ñ.txt"]));
+    await stageWorkspaceFile(cwd, literal);
+    expect((await execFileAsync("git", ["ls-files", "-z"], { cwd })).stdout).toBe(literal + "\0");
+    await unstageWorkspaceFile(cwd, literal);
+    expect(await readWorkspaceSnapshot(cwd)).toEqual(before);
+  } finally { await rm(cwd, { recursive: true, force: true }); }
+});
+
+
+it("uses root-relative porcelain paths for diffs, stage and commit from a subdirectory", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "cockpit-subdir-"));
+  try {
+    await execFileAsync("git", ["init", "-q"], { cwd });
+    await execFileAsync("git", ["config", "user.name", "Fixture"], { cwd });
+    await execFileAsync("git", ["config", "user.email", "fixture@example.invalid"], { cwd });
+    const sub = join(cwd, "sub");
+    await mkdir(sub);
+    await writeFile(join(cwd, "note.txt"), "root fixture\n");
+    await writeFile(join(sub, "note.txt"), "sub fixture\n");
+    const status = await readWorkspaceSnapshot(sub);
+    expect(status.files.map((file) => file.path)).toEqual(["note.txt", "sub/note.txt"]);
+    expect((await readWorkspaceDiff(sub, status.files[0]!)).text).toContain("+root fixture");
+    await stageWorkspaceFile(sub, "note.txt");
+    expect((await execFileAsync("git", ["ls-files", "-z"], { cwd })).stdout).toBe("note.txt\0");
+    await unstageWorkspaceFile(sub, "note.txt");
+    expect(await readWorkspaceSnapshot(sub)).toEqual(status);
+    await stageAllWorkspaceFiles(sub);
+    expect((await readWorkspaceSnapshot(sub)).files.every((file) => file.status === "A ")).toBe(true);
+    await unstageAllWorkspaceFiles(sub);
+    expect(await readWorkspaceSnapshot(sub)).toEqual(status);
+    await stageAllWorkspaceFiles(sub);
+    await commitWorkspace(sub, "both notes");
+    expect((await readWorkspaceSnapshot(sub)).files).toEqual([]);
+  } finally { await rm(cwd, { recursive: true, force: true }); }
 });

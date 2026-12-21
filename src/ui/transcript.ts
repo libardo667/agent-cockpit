@@ -1,20 +1,43 @@
-import type {
-  Activity,
-  ChatMessage,
-  CockpitState,
-  TranscriptEntry,
-  TurnPlan,
-} from "../state/reducer.js";
+import { nodeTone, statusGlyph, type Tone, type TranscriptNode, type Turn } from "../state/model.js";
+import type { SessionModel } from "../state/session.js";
 
-export type TranscriptTone = "user" | "assistant" | "plan" | "reasoning" | "activity" | "muted";
+export type LineKind = "turnTop" | "turnBottom" | "header" | "body";
 
 export interface TranscriptLine {
   id: string;
-  cardId: string;
-  kind: "top" | "section" | "content" | "bottom";
+  nodeId: string | null;
+  kind: LineKind;
+  depth: number;
   text: string;
-  tone: TranscriptTone;
+  tone: Tone;
   toggleKey?: string;
+}
+
+interface Block {
+  key: string;
+  node: TranscriptNode | null;
+  turn: Turn;
+  kind: "turnTop" | "turnBottom" | "node";
+  depth: number;
+  collapsed: boolean;
+  expandable: boolean;
+  /** Composed body text; sliced by `spans` to build visible lines. */
+  text: string;
+  /** Wrapped body line boundaries as flat (start, end) pairs. */
+  spans: Uint32Array;
+  height: number;
+}
+
+export interface TranscriptLayout {
+  blocks: Block[];
+  /** Absolute first line of each block; one extra entry holds the total. */
+  starts: number[];
+  total: number;
+  width: number;
+  /** Node ids carrying a fold toggle, in display order. */
+  toggles: string[];
+  transcriptRev: number;
+  foldRev: number;
 }
 
 export interface TranscriptViewport {
@@ -27,294 +50,344 @@ export interface TranscriptViewport {
   bottomStart: number;
 }
 
-interface TurnCard {
-  id: string;
-  status: string;
-  entries: TranscriptEntry[];
+const INDENT = 2;
+const EMPTY = new Uint32Array(0);
+
+interface CacheEntry {
+  rev: number;
+  width: number;
+  depth: number;
+  text: string;
+  spans: Uint32Array;
 }
 
-export const buildTranscriptLines = (
-  state: CockpitState,
-  width: number,
-  foldToggles: ReadonlySet<string> = new Set(),
-): TranscriptLine[] => {
-  const cardWidth = Math.max(20, width);
-  return turnCards(state).flatMap((card, index) =>
-    cardLines(state, card, index, cardWidth, foldToggles),
-  );
-};
+/**
+ * Turns the session tree into terminal lines without ever materialising the
+ * whole transcript.
+ *
+ * Layout is O(visible nodes) and allocates no strings: each node's wrapped
+ * body is described by cached (start, end) offset pairs recomputed only when
+ * that node's content, depth, or the terminal width changes. Line objects are
+ * built for the visible window alone, so a thread with a million lines costs
+ * the same per frame as a thread with fifty.
+ */
+export class TranscriptRenderer {
+  #cache = new Map<string, CacheEntry>();
+  #layout: TranscriptLayout | null = null;
+  #layoutSessionId: string | null = null;
+  /** Counts full layout walks; asserted against in the complexity tests. */
+  layoutCount = 0;
 
-export const transcriptToggleKeys = (lines: TranscriptLine[]): string[] =>
-  lines.flatMap((line) => (line.toggleKey ? [line.toggleKey] : []));
+  layout(model: SessionModel, width: number): TranscriptLayout {
+    const cached = this.#layout;
+    if (
+      cached &&
+      this.#layoutSessionId === model.id &&
+      cached.width === width &&
+      cached.transcriptRev === model.transcriptRev &&
+      cached.foldRev === model.foldRev
+    ) {
+      return cached;
+    }
+    if (cached && (cached.width !== width || this.#layoutSessionId !== model.id)) {
+      this.#cache.clear();
+    }
+    this.layoutCount += 1;
 
-const turnCards = (state: CockpitState): TurnCard[] => {
-  const discovered = state.transcriptEntries.flatMap((entry) => entry.turnId ? [entry.turnId] : []);
-  const turnIds = unique([...state.turnOrder, ...discovered]);
-  const cards = turnIds.map((turnId) => ({
-    id: turnId,
-    status: turnId === state.activeTurnId ? "running" : "complete",
-    entries: state.transcriptEntries.filter((entry) => entry.turnId === turnId),
-  }));
-  const unassignedEntries = state.transcriptEntries.filter((entry) => !entry.turnId);
-  if (unassignedEntries.length) {
-    cards.push({
-      id: "pending-turn",
-      status: state.activeTurnId ? "running" : "pending",
-      entries: unassignedEntries,
-    });
-  }
-  return cards.filter((card) => card.entries.length);
-};
+    const blocks: Block[] = [];
+    const starts: number[] = [];
+    const toggles: string[] = [];
+    let total = 0;
 
-const cardLines = (
-  state: CockpitState,
-  card: TurnCard,
-  index: number,
-  width: number,
-  foldToggles: ReadonlySet<string>,
-): TranscriptLine[] => {
-  const lines: TranscriptLine[] = [
-    line(card, "top", borderTop(`TURN ${index + 1} · ${card.status.toUpperCase()}`, width), "muted"),
-  ];
-  for (const entry of card.entries) pushEntry(lines, state, card, entry, width, foldToggles);
-  lines.push(line(card, "bottom", borderBottom(width), "muted"));
-  return lines;
-};
+    const push = (block: Block) => {
+      starts.push(total);
+      blocks.push(block);
+      total += block.height;
+    };
 
-const pushEntry = (
-  lines: TranscriptLine[],
-  state: CockpitState,
-  card: TurnCard,
-  entry: TranscriptEntry,
-  width: number,
-  foldToggles: ReadonlySet<string>,
-) => {
-  if (entry.kind === "message") {
-    const message = state.messages.find((candidate) => candidate.id === entry.sourceId);
-    if (!message) return;
-    pushSection(
-      lines,
-      card,
-      entry.id,
-      messageLabel(message),
-      splitLines(message.text),
-      message.role === "user" ? "user" : "assistant",
-      width,
-      foldToggles,
-      false,
-    );
-    return;
-  }
-  if (entry.kind === "turnPlan") {
-    const plan = state.turnPlans[entry.sourceId];
-    if (!plan) return;
-    const completed = plan.steps.filter((step) => step.status === "completed").length;
-    pushSection(
-      lines,
-      card,
-      entry.id,
-      `PLAN ${completed}/${plan.steps.length}`,
-      planText(plan),
-      "plan",
-      width,
-      foldToggles,
-      false,
-    );
-    return;
-  }
-  const activity = state.activities.find((candidate) => candidate.id === entry.sourceId);
-  if (!activity) return;
-  if (entry.kind === "plan") {
-    pushSection(lines, card, entry.id, "PLAN", splitLines(activity.output || activity.detail), "plan", width, foldToggles, false);
-    return;
-  }
-  if (entry.kind === "reasoning") {
-    pushSection(lines, card, entry.id, "REASONING SUMMARY", splitLines(activity.detail || activity.output), "reasoning", width, foldToggles, false);
-    return;
-  }
-  if (entry.kind === "activityOutput") {
-    pushSection(
-      lines,
-      card,
-      entry.id,
-      `ACTIVITY: OUTPUT · ${activityGlyph(activity)}`,
-      splitLines(activity.output),
-      "activity",
-      width,
-      foldToggles,
-      true,
-    );
-    return;
-  }
-  pushSection(
-    lines,
-    card,
-    entry.id,
-    `${activityLabel(activity)} · ${activityGlyph(activity)}`,
-    activityDescription(activity),
-    "activity",
-    width,
-    foldToggles,
-    true,
-  );
-};
-
-const pushSection = (
-  lines: TranscriptLine[],
-  card: TurnCard,
-  section: string,
-  label: string,
-  content: string[],
-  tone: TranscriptTone,
-  width: number,
-  foldToggles: ReadonlySet<string>,
-  collapsedByDefault: boolean,
-) => {
-  const toggleKey = `${card.id}:${section}`;
-  const isCollapsed = collapsedByDefault !== foldToggles.has(toggleKey);
-  lines.push({
-    ...line(card, "section", `├─ [${isCollapsed ? "+" : "−"}] ${label}`, tone),
-    id: `${toggleKey}:section`,
-    toggleKey,
-  });
-  if (isCollapsed) return;
-  const contentWidth = Math.max(8, width - 5);
-  let row = 0;
-  for (const raw of content.length ? content : [""]) {
-    for (const wrapped of wrapText(raw, contentWidth)) {
-      lines.push({
-        id: `${card.id}-${section}-${row++}`,
-        cardId: card.id,
-        kind: "content",
-        text: `│  │ ${wrapped}`,
-        tone,
+    const walk = (node: TranscriptNode, turn: Turn, depth: number) => {
+      const children = model.children(node);
+      // An agent can open a reasoning or message item and never put anything in
+      // it. A header with nothing under it is noise, so it waits until it has
+      // something to say.
+      if (!children.length && isSilent(node)) return;
+      const collapsed = model.isCollapsed(node);
+      const entry = collapsed ? null : this.#entry(node, width, depth);
+      const spans = entry?.spans ?? EMPTY;
+      push({
+        key: node.id,
+        node,
+        turn,
+        kind: "node",
+        depth,
+        collapsed,
+        expandable: children.length > 0 || !node.body.isEmpty || node.detail.length > 0,
+        text: entry?.text ?? "",
+        spans,
+        height: 1 + spans.length / 2,
       });
+      toggles.push(node.id);
+      if (collapsed) return;
+      for (const child of children) walk(child, turn, depth + 1);
+    };
+
+    for (const turn of model.orderedTurns()) {
+      push(decoration(`${turn.id}:top`, turn, "turnTop"));
+      for (const root of model.roots(turn)) walk(root, turn, 0);
+      push(decoration(`${turn.id}:bottom`, turn, "turnBottom"));
+    }
+    starts.push(total);
+
+    if (this.#cache.size > model.nodes.size * 2 + 64) this.#prune(model);
+    const layout: TranscriptLayout = {
+      blocks,
+      starts,
+      total,
+      width,
+      toggles,
+      transcriptRev: model.transcriptRev,
+      foldRev: model.foldRev,
+    };
+    this.#layout = layout;
+    this.#layoutSessionId = model.id;
+    return layout;
+  }
+
+  /** Materialise exactly the lines in [start, start + rows). */
+  slice(layout: TranscriptLayout, start: number, rows: number): TranscriptLine[] {
+    const from = Math.max(0, Math.min(start, layout.total));
+    const to = Math.min(layout.total, from + Math.max(0, rows));
+    const lines: TranscriptLine[] = [];
+    let index = findBlock(layout, from);
+    while (index < layout.blocks.length && (layout.starts[index] as number) < to) {
+      const block = layout.blocks[index] as Block;
+      const blockStart = layout.starts[index] as number;
+      const localFrom = Math.max(0, from - blockStart);
+      const localTo = Math.min(block.height, to - blockStart);
+      for (let local = localFrom; local < localTo; local += 1) {
+        lines.push(renderLine(block, local, layout.width));
+      }
+      index += 1;
+    }
+    return lines;
+  }
+
+  viewport(
+    model: SessionModel,
+    width: number,
+    rows: number,
+    offsetFromBottom: number,
+  ): TranscriptViewport {
+    const layout = this.layout(model, width);
+    const height = Math.max(1, rows);
+    const bottomStart = Math.max(0, layout.total - height);
+    const offset = Math.min(Math.max(0, offsetFromBottom), bottomStart);
+    const start = bottomStart - offset;
+    const end = Math.min(layout.total, start + height);
+    return {
+      lines: this.slice(layout, start, height),
+      start,
+      end,
+      total: layout.total,
+      offset,
+      maxOffset: bottomStart,
+      bottomStart,
+    };
+  }
+
+  /** First line of the block rendering this node, or -1 when it is hidden. */
+  lineOf(layout: TranscriptLayout, nodeId: string): number {
+    const index = layout.blocks.findIndex((block) => block.node?.id === nodeId);
+    return index < 0 ? -1 : (layout.starts[index] as number);
+  }
+
+  #entry(node: TranscriptNode, width: number, depth: number): CacheEntry {
+    const cached = this.#cache.get(node.id);
+    if (cached && cached.rev === node.rev && cached.width === width && cached.depth === depth) {
+      return cached;
+    }
+    const text = bodyText(node);
+    const entry: CacheEntry = {
+      rev: node.rev,
+      width,
+      depth,
+      text,
+      spans: wrapSpans(text, bodyWidth(width, depth)),
+    };
+    this.#cache.set(node.id, entry);
+    return entry;
+  }
+
+  #prune(model: SessionModel): void {
+    for (const id of this.#cache.keys()) {
+      if (!model.nodes.has(id)) this.#cache.delete(id);
     }
   }
-};
+}
 
-const activityDescription = (activity: Activity): string[] => {
-  const duration = activity.durationMs === null ? "" : ` · ${formatDuration(activity.durationMs)}`;
-  return [
-    `${activity.label}${duration}`,
-    ...(activity.detail ? splitLines(activity.detail) : []),
-  ];
-};
-
-const activityLabel = (activity: Activity): string => {
-  if (activity.kind === "command") return "ACTIVITY: COMMAND";
-  if (activity.kind === "file") return "ACTIVITY: FILE CHANGE";
-  if (activity.kind === "tool") return "ACTIVITY: TOOL";
-  if (activity.kind === "search") return "ACTIVITY: SEARCH";
-  if (activity.kind === "agent") return "ACTIVITY: AGENT";
-  return "ACTIVITY: OTHER";
-};
-
-const planText = (plan: TurnPlan): string[] => [
-  ...(plan.explanation ? [plan.explanation, ""] : []),
-  ...plan.steps.map((step) => `${planGlyph(step.status)} ${step.step}`),
-];
-
-const splitLines = (value: string): string[] =>
-  value ? value.replaceAll("\r\n", "\n").replaceAll("\r", "\n").split("\n") : [];
-
-const line = (
-  card: TurnCard,
-  kind: TranscriptLine["kind"],
-  text: string,
-  tone: TranscriptTone,
-): TranscriptLine => ({
-  id: `${card.id}-${kind}-${text}`,
-  cardId: card.id,
+const decoration = (key: string, turn: Turn, kind: "turnTop" | "turnBottom"): Block => ({
+  key,
+  node: null,
+  turn,
   kind,
-  text,
-  tone,
+  depth: 0,
+  collapsed: false,
+  expandable: false,
+  text: "",
+  spans: EMPTY,
+  height: 1,
 });
 
-const messageLabel = (message: ChatMessage): string => {
-  if (message.role === "user") return "YOU";
-  if (message.phase === "commentary") return "MODEL: WORKING";
-  if (message.phase === "final_answer") return "MODEL: FINAL";
-  return message.phase
-    ? `MODEL: ${message.phase.replaceAll("_", " ").toUpperCase()}`
-    : "MODEL RESPONSE";
+const CONTENT_KINDS = new Set(["reasoning", "assistantMessage", "userMessage", "plan", "note"]);
+
+const isSilent = (node: TranscriptNode): boolean =>
+  CONTENT_KINDS.has(node.kind) && node.body.isEmpty && !node.detail;
+
+const bodyText = (node: TranscriptNode): string => {
+  const body = node.body.toDisplayString();
+  if (!node.detail) return body;
+  return body ? `${node.detail}\n${body}` : node.detail;
 };
 
-const planGlyph = (status: string): string =>
-  status === "completed" ? "✓" : status === "inProgress" ? "●" : "○";
+const bodyWidth = (width: number, depth: number): number =>
+  Math.max(8, width - 5 - depth * INDENT);
 
-const activityGlyph = (activity: Activity): string => {
-  if (activity.status === "failed" || (activity.exitCode !== null && activity.exitCode !== 0)) {
-    return "✗";
+const findBlock = (layout: TranscriptLayout, line: number): number => {
+  let low = 0;
+  let high = layout.blocks.length - 1;
+  let found = 0;
+  while (low <= high) {
+    const middle = (low + high) >> 1;
+    if ((layout.starts[middle] as number) <= line) {
+      found = middle;
+      low = middle + 1;
+    } else {
+      high = middle - 1;
+    }
   }
-  return activity.status === "completed" ? "✓" : activity.status === "declined" ? "⊘" : "●";
+  return found;
+};
+
+const renderLine = (block: Block, local: number, width: number): TranscriptLine => {
+  if (block.kind === "turnTop") {
+    return {
+      id: `${block.key}`,
+      nodeId: null,
+      kind: "turnTop",
+      depth: 0,
+      text: turnTopText(block.turn, width),
+      tone: "muted",
+    };
+  }
+  if (block.kind === "turnBottom") {
+    return {
+      id: `${block.key}`,
+      nodeId: null,
+      kind: "turnBottom",
+      depth: 0,
+      text: `╰${"─".repeat(Math.max(0, width - 2))}╯`,
+      tone: "muted",
+    };
+  }
+  const node = block.node as TranscriptNode;
+  const tone = nodeTone(node);
+  if (local === 0) {
+    return {
+      id: `${node.id}:h`,
+      nodeId: node.id,
+      kind: "header",
+      depth: block.depth,
+      text: headerText(node, block),
+      tone,
+      toggleKey: node.id,
+    };
+  }
+  const span = (local - 1) * 2;
+  return {
+    id: `${node.id}:${local}`,
+    nodeId: node.id,
+    kind: "body",
+    depth: block.depth,
+    text: `│ ${guide(block.depth)}│ ${block.text.slice(
+      block.spans[span] as number,
+      block.spans[span + 1] as number,
+    )}`,
+    tone,
+  };
+};
+
+const guide = (depth: number): string => "│ ".repeat(depth);
+
+const turnTopText = (turn: Turn, width: number): string => {
+  const title = turn.title ? ` · ${oneLine(turn.title).slice(0, 42)}` : "";
+  const prefix = `╭─ TURN ${turn.index} · ${turn.status.toUpperCase()}${title} `;
+  return `${prefix}${"─".repeat(Math.max(0, width - prefix.length - 1))}╮`;
+};
+
+const headerText = (node: TranscriptNode, block: Block): string => {
+  const marker = !block.expandable ? "·" : block.collapsed ? "+" : "−";
+  const suffix = [
+    node.exitCode !== null && node.exitCode !== 0 ? `exit ${node.exitCode}` : "",
+    node.durationMs === null ? "" : formatDuration(node.durationMs),
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  return `│ ${guide(block.depth)}${block.depth ? "└" : "├"}─[${marker}] ${statusGlyph(
+    node.status,
+  )} ${node.label}${suffix ? ` · ${suffix}` : ""}`;
 };
 
 const formatDuration = (milliseconds: number): string =>
   milliseconds < 1_000 ? `${milliseconds}ms` : `${(milliseconds / 1_000).toFixed(1)}s`;
 
-export const transcriptViewport = (
-  lines: TranscriptLine[],
-  height: number,
-  offsetFromBottom: number,
-): TranscriptViewport => {
-  const rows = Math.max(1, height);
-  const bottomStart = bottomAlignedStart(lines, rows);
-  const maxOffset = bottomStart;
-  const offset = Math.min(Math.max(0, offsetFromBottom), maxOffset);
-  const start = Math.max(0, bottomStart - offset);
-  const end = Math.min(lines.length, start + rows);
-  return {
-    lines: lines.slice(start, end),
-    start,
-    end,
-    total: lines.length,
-    offset,
-    maxOffset,
-    bottomStart,
-  };
-};
+const oneLine = (value: string): string => value.replaceAll(/\s+/gu, " ").trim();
 
-const bottomAlignedStart = (lines: TranscriptLine[], height: number): number => {
-  let start = lines.length;
-  while (start > 0) {
-    const cardId = lines[start - 1]?.cardId;
-    let cardStart = start - 1;
-    while (cardStart > 0 && lines[cardStart - 1]?.cardId === cardId) cardStart -= 1;
-    if (lines.length - cardStart > height) {
-      return start === lines.length ? Math.max(0, lines.length - height) : start;
-    }
-    start = cardStart;
-  }
-  return 0;
-};
-
-export const wrapText = (value: string, width: number): string[] => {
+/**
+ * Wrapped line boundaries as flat (start, end) pairs.
+ *
+ * Offsets rather than substrings: a body only pays for the characters actually
+ * on screen, and the boundaries survive in cache across frames.
+ */
+export const wrapSpans = (text: string, width: number): Uint32Array => {
+  if (!text) return EMPTY;
   const lineWidth = Math.max(1, width);
-  const characters = Array.from(value);
-  if (!characters.length) return [""];
-  const lines: string[] = [];
-  let remaining = characters;
-  while (remaining.length > lineWidth) {
-    let split = lineWidth;
-    for (let index = lineWidth; index > 0; index -= 1) {
-      if (/\s/u.test(remaining[index - 1] ?? "")) {
-        split = index;
-        break;
+  const spans: number[] = [];
+  let cursor = 0;
+  for (;;) {
+    const newline = text.indexOf("\n", cursor);
+    const segmentEnd = newline === -1 ? text.length : newline;
+    let start = cursor;
+    while (segmentEnd - start > lineWidth) {
+      let split = start + lineWidth;
+      for (let index = split; index > start; index -= 1) {
+        if (isSpace(text.charCodeAt(index - 1))) {
+          split = index;
+          break;
+        }
       }
+      if (split === start + lineWidth && isLowSurrogate(text.charCodeAt(split))) split -= 1;
+      spans.push(start, split);
+      start = split;
     }
-    lines.push(remaining.slice(0, split).join(""));
-    remaining = remaining.slice(split);
+    spans.push(start, segmentEnd);
+    if (newline === -1) break;
+    cursor = newline + 1;
   }
-  lines.push(remaining.join(""));
-  return lines;
+  return Uint32Array.from(spans);
 };
 
-const borderTop = (label: string, width: number): string => {
-  const prefix = `╭─ ${label} `;
-  return `${prefix}${"─".repeat(Math.max(0, width - Array.from(prefix).length - 1))}╮`;
+/** Convenience wrapper for panels rendering short, static text. */
+export const wrapText = (value: string, width: number): string[] => {
+  if (!value) return [""];
+  const spans = wrapSpans(value, width);
+  const lines: string[] = [];
+  for (let index = 0; index < spans.length; index += 2) {
+    lines.push(value.slice(spans[index] as number, spans[index + 1] as number));
+  }
+  return lines.length ? lines : [""];
 };
 
-const borderBottom = (width: number): string => `╰${"─".repeat(Math.max(0, width - 2))}╯`;
+const isSpace = (code: number): boolean =>
+  code === 32 || code === 9 || code === 10 || code === 13 || code === 12 || code === 11;
 
-const unique = (values: string[]): string[] => [...new Set(values)];
+const isLowSurrogate = (code: number): boolean => code >= 0xdc00 && code <= 0xdfff;

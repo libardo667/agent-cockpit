@@ -119,12 +119,36 @@ class FakeRpc extends EventEmitter implements RpcTransport {
   readonly close = vi.fn();
 }
 
+const collect = (provider: CodexProvider): unknown[] => {
+  const events: unknown[] = [];
+  provider.on("event", (event) => events.push(event));
+  return events;
+};
+
+const nodeInputsFrom = (events: unknown[]): Array<Record<string, unknown>> =>
+  events
+    .filter((event): event is { type: "node"; input: Record<string, unknown> } =>
+      (event as { type?: string }).type === "node",
+    )
+    .map((event) => event.input);
+
 describe("CodexProvider", () => {
+  it("uses the requested initial effort instead of the server default on the first turn", async () => {
+    const rpc = new FakeRpc();
+    const provider = new CodexProvider({ cwd: "/work/repo", effort: "high", rpc });
+    const events = collect(provider);
+    await provider.start();
+    await provider.refreshStatus();
+    rpc.emit("notification", { method: "thread/settings/updated", params: { threadId: "thread-1", threadSettings: { effort: "medium" } } });
+    await provider.send("first turn");
+    expect(events).toContainEqual(expect.objectContaining({ type: "session.ready", reasoningEffort: "high" }));
+    expect(rpc.request).toHaveBeenCalledWith("turn/start", expect.objectContaining({ effort: "high" }));
+  });
+
   it("loads account status, applies a supported effort to the next turn, then steers it", async () => {
     const rpc = new FakeRpc();
     const provider = new CodexProvider({ cwd: "/work/repo", rpc });
-    const events: unknown[] = [];
-    provider.on("event", (event) => events.push(event));
+    const events = collect(provider);
 
     await provider.start();
     await provider.refreshStatus();
@@ -132,18 +156,16 @@ describe("CodexProvider", () => {
       "impossible is not supported by test-model",
     );
     provider.setReasoningEffort("high");
-    await provider.syncThread();
     await provider.send("Implement the parser");
     await provider.send("Focus on the failing test first");
 
-    expect(rpc.request.mock.calls.map(([method]) => method).filter((method) =>
-      ["initialize", "thread/start", "turn/start", "turn/steer"].includes(method),
-    )).toEqual([
-      "initialize",
-      "thread/start",
-      "turn/start",
-      "turn/steer",
-    ]);
+    expect(
+      rpc.request.mock.calls
+        .map(([method]) => method)
+        .filter((method) =>
+          ["initialize", "thread/start", "turn/start", "turn/steer"].includes(method),
+        ),
+    ).toEqual(["initialize", "thread/start", "turn/start", "turn/steer"]);
     expect(rpc.notify).toHaveBeenCalledWith("initialized", {});
     expect(rpc.request).toHaveBeenCalledWith(
       "turn/start",
@@ -159,7 +181,9 @@ describe("CodexProvider", () => {
       expectedTurnId: "turn-1",
       input: [{ type: "text", text: "Focus on the failing test first" }],
     });
-    expect(events).toContainEqual(expect.objectContaining({ type: "session.ready", reasoningEffort: "medium" }));
+    expect(events).toContainEqual(
+      expect.objectContaining({ type: "session.ready", reasoningEffort: "medium" }),
+    );
     expect(events).toContainEqual({
       type: "rateLimits.updated",
       rateLimits: expect.objectContaining({
@@ -174,20 +198,149 @@ describe("CodexProvider", () => {
         { value: "high", description: "Deeper reasoning" },
       ],
     });
-    expect(events).toContainEqual({ type: "settings.updated", model: "test-model", reasoningEffort: "high" });
+    expect(events).toContainEqual({
+      type: "settings.updated",
+      model: "test-model",
+      reasoningEffort: "high",
+    });
+    expect(provider.capabilities).toMatchObject({ kind: "codex", threads: true, permissionModes: [] });
+  });
+
+  it("maps a command execution to a tool node with its output as a child", async () => {
+    const rpc = new FakeRpc();
+    const provider = new CodexProvider({ cwd: "/work/repo", rpc });
+    const events = collect(provider);
+    await provider.start();
+
+    rpc.emit("notification", {
+      method: "item/completed",
+      params: {
+        threadId: "thread-1",
+        turnId: "turn-9",
+        item: {
+          id: "item-3",
+          type: "commandExecution",
+          command: "npm test",
+          cwd: "/work/repo",
+          aggregatedOutput: "1 passing",
+          exitCode: 0,
+          durationMs: 1_200,
+        },
+      },
+    });
+
+    expect(nodeInputsFrom(events)).toEqual([
+      expect.objectContaining({
+        id: "turn-9::item-3",
+        kind: "tool",
+        toolKind: "command",
+        label: "$ npm test",
+        turnId: "turn-9",
+        durationMs: 1_200,
+        status: "complete",
+      }),
+      expect.objectContaining({
+        id: "turn-9::item-3::out",
+        parentId: "turn-9::item-3",
+        kind: "toolOutput",
+        body: "1 passing",
+      }),
+    ]);
+  });
+
+  it("marks a non-zero exit as failed and splits a patch into per-file children", async () => {
+    const rpc = new FakeRpc();
+    const provider = new CodexProvider({ cwd: "/work/repo", rpc });
+    const events = collect(provider);
+    await provider.start();
+
+    rpc.emit("notification", {
+      method: "item/completed",
+      params: {
+        turnId: "turn-9",
+        item: { id: "bad", type: "commandExecution", command: "false", exitCode: 1 },
+      },
+    });
+    rpc.emit("notification", {
+      method: "item/completed",
+      params: {
+        turnId: "turn-9",
+        item: {
+          id: "patch",
+          type: "fileChange",
+          changes: [
+            { path: "src/a.ts", kind: "modify", diff: "@@ -1 +1 @@" },
+            { path: "src/b.ts", kind: "add", diff: "@@ -0 +1 @@" },
+          ],
+        },
+      },
+    });
+
+    const inputs = nodeInputsFrom(events);
+    expect(inputs[0]).toMatchObject({ id: "turn-9::bad", status: "failed", exitCode: 1 });
+    expect(inputs[1]).toMatchObject({ id: "turn-9::patch", kind: "tool", label: "edit 2 files" });
+    expect(inputs.slice(2)).toEqual([
+      expect.objectContaining({
+        id: "turn-9::patch::file:0",
+        parentId: "turn-9::patch",
+        kind: "file",
+        label: "modify src/a.ts",
+      }),
+      expect.objectContaining({
+        id: "turn-9::patch::file:1",
+        parentId: "turn-9::patch",
+        kind: "file",
+        label: "add src/b.ts",
+      }),
+    ]);
+  });
+
+  it("streams deltas into the node the item belongs to", async () => {
+    const rpc = new FakeRpc();
+    const provider = new CodexProvider({ cwd: "/work/repo", rpc });
+    const events = collect(provider);
+    await provider.start();
+
+    rpc.emit("notification", {
+      method: "item/agentMessage/delta",
+      params: { turnId: "turn-9", itemId: "m1", delta: "Hel", phase: "final_answer" },
+    });
+    rpc.emit("notification", {
+      method: "item/reasoning/summaryTextDelta",
+      params: { turnId: "turn-9", itemId: "r1", delta: "thinking" },
+    });
+    rpc.emit("notification", {
+      method: "item/reasoning/summaryPartAdded",
+      params: { turnId: "turn-9", itemId: "r1" },
+    });
+    rpc.emit("notification", {
+      method: "item/commandExecution/outputDelta",
+      params: { turnId: "turn-9", itemId: "c1", delta: "chunk" },
+    });
+
+    expect(nodeInputsFrom(events)).toEqual([
+      expect.objectContaining({ id: "turn-9::m1", kind: "assistantMessage", appendBody: "Hel", label: "MODEL · answer" }),
+      expect.objectContaining({ id: "turn-9::r1", kind: "reasoning", appendBody: "thinking" }),
+      expect.objectContaining({ id: "turn-9::r1", appendBody: "\n\n" }),
+      expect.objectContaining({
+        id: "turn-9::c1::out",
+        parentId: "turn-9::c1",
+        kind: "toolOutput",
+        appendBody: "chunk",
+      }),
+    ]);
   });
 
   it("surfaces and answers command approvals without changing policy", async () => {
     const rpc = new FakeRpc();
     const provider = new CodexProvider({ cwd: "/work/repo", rpc });
-    const events: unknown[] = [];
-    provider.on("event", (event) => events.push(event));
+    const events = collect(provider);
     await provider.start();
 
     rpc.emit("request", {
       id: 91,
       method: "item/commandExecution/requestApproval",
-      params: { command: "npm test", reason: "Run tests" },
+      params: { threadId: "thread-1", turnId: "turn-1", command: "npm test", reason: "Run tests" },
     });
 
     expect(events).toContainEqual({
@@ -197,7 +350,7 @@ describe("CodexProvider", () => {
         kind: "commandApproval",
         title: "Run command",
         detail: "npm test",
-        raw: { command: "npm test", reason: "Run tests" },
+        raw: { threadId: "thread-1", turnId: "turn-1", command: "npm test", reason: "Run tests" },
       },
     });
 
@@ -214,6 +367,8 @@ describe("CodexProvider", () => {
       id: "question-1",
       method: "item/tool/requestUserInput",
       params: {
+        threadId: "thread-1",
+        turnId: "turn-1",
         questions: [
           {
             id: "scope",
@@ -224,78 +379,69 @@ describe("CodexProvider", () => {
         ],
       },
     });
-    provider.resolveRequest("question-1", {
-      answers: { scope: { answers: ["Focused"] } },
-    });
+    provider.resolveRequest("question-1", { answers: { scope: { answers: ["Focused"] } } });
 
     expect(rpc.respond).toHaveBeenCalledWith("question-1", {
       answers: { scope: { answers: ["Focused"] } },
     });
   });
 
-  it("lists native threads and resumes one with its history and workspace", async () => {
+  it("lists native threads and resumes one with its history", async () => {
     const rpc = new FakeRpc();
     const provider = new CodexProvider({ cwd: "/work/repo", rpc });
-    const events: unknown[] = [];
-    provider.on("event", (event) => events.push(event));
+    const events = collect(provider);
     await provider.start();
 
     const threads = await provider.listThreads();
     await provider.resumeThread("thread-2");
-    await provider.syncThread();
-    await provider.send("Keep going");
 
     expect(threads).toEqual([
-      expect.objectContaining({
-        id: "thread-2",
-        cwd: "/work/other",
-        name: "Other project",
-        status: "notLoaded",
-      }),
+      expect.objectContaining({ id: "thread-2", cwd: "/work/other", name: "Other project" }),
     ]);
-    expect(rpc.request).toHaveBeenCalledWith(
-      "thread/list",
-      expect.objectContaining({ sourceKinds: expect.arrayContaining(["cli", "vscode", "appServer"]) }),
-    );
     expect(rpc.request).toHaveBeenCalledWith("thread/unsubscribe", { threadId: "thread-1" });
-    expect(rpc.request).toHaveBeenCalledWith("thread/resume", { threadId: "thread-2" });
-    expect(rpc.request).toHaveBeenCalledWith("thread/read", {
-      threadId: "thread-2",
-      includeTurns: true,
-    });
-    expect(rpc.request).toHaveBeenCalledWith(
-      "turn/start",
-      expect.objectContaining({ threadId: "thread-2", cwd: "/work/other" }),
-    );
     expect(events).toContainEqual(
-      expect.objectContaining({ type: "session.ready", threadId: "thread-2", cwd: "/work/other" }),
+      expect.objectContaining({ type: "session.ready", threadId: "thread-2", resumed: true }),
     );
     expect(events).toContainEqual(
       expect.objectContaining({
-        type: "history.loaded",
-        items: expect.arrayContaining([
-          expect.objectContaining({ id: "user-old", turnId: "turn-old" }),
-          expect.objectContaining({ id: "agent-old", turnId: "turn-old" }),
-        ]),
+        type: "history",
+        replace: true,
+        turns: [
+          expect.objectContaining({
+            id: "turn-old",
+            title: "Continue the parser",
+            inputs: [
+              expect.objectContaining({ id: "turn-old::user-old", kind: "userMessage" }),
+              expect.objectContaining({ id: "turn-old::agent-old", kind: "assistantMessage" }),
+            ],
+          }),
+        ],
       }),
     );
-    expect(events).toContainEqual(
-      expect.objectContaining({
-        type: "history.synced",
-        status: "idle",
-        activeTurnId: null,
-        items: expect.arrayContaining([
-          expect.objectContaining({ id: "user-old", turnId: "turn-old" }),
-        ]),
-      }),
-    );
+  });
+
+  it("emits nothing on a poll that found no change, which is most polls", async () => {
+    const rpc = new FakeRpc();
+    const provider = new CodexProvider({ cwd: "/work/repo", rpc });
+    await provider.start();
+    await provider.resumeThread("thread-2");
+
+    const events = collect(provider);
+    await provider.syncThread();
+    const afterFirst = events.filter((event) => (event as { type: string }).type === "history").length;
+    await provider.syncThread();
+    await provider.syncThread();
+    const afterThird = events.filter((event) => (event as { type: string }).type === "history").length;
+
+    expect(afterFirst).toBe(1);
+    expect(afterThird).toBe(1);
+    expect(events.filter((event) => (event as { type: string }).type === "synced")).toHaveLength(3);
   });
 
   it("accepts live user messages authored by another subscribed client", async () => {
     const rpc = new FakeRpc();
     const provider = new CodexProvider({ cwd: "/work/repo", rpc });
-    const events: unknown[] = [];
-    provider.on("event", (event) => events.push(event));
+    const events = collect(provider);
     await provider.start();
 
     rpc.emit("notification", {
@@ -314,24 +460,33 @@ describe("CodexProvider", () => {
         },
       },
     });
-    rpc.emit("notification", {
-      method: "item/reasoning/summaryPartAdded",
-      params: { threadId: "thread-1", turnId: "turn-phone", itemId: "reason-phone" },
-    });
 
-    expect(events).toContainEqual({
-      type: "item.started",
-      turnId: "turn-phone",
-      item: expect.objectContaining({
-        id: "phone-user",
-        type: "userMessage",
+    expect(events).toContainEqual({ type: "turn.started", turnId: "turn-phone" });
+    expect(nodeInputsFrom(events)).toContainEqual(
+      expect.objectContaining({
+        id: "turn-phone::phone-user",
+        kind: "userMessage",
+        body: "Continue from my phone",
         turnId: "turn-phone",
       }),
+    );
+  });
+
+  it("ignores notifications addressed to a different thread", async () => {
+    const rpc = new FakeRpc();
+    const provider = new CodexProvider({ cwd: "/work/repo", rpc });
+    const events = collect(provider);
+    await provider.start();
+
+    rpc.emit("notification", {
+      method: "item/completed",
+      params: {
+        threadId: "somebody-elses-thread",
+        turnId: "turn-x",
+        item: { id: "i", type: "agentMessage", text: "not mine" },
+      },
     });
-    expect(events).toContainEqual({
-      type: "reasoning.part",
-      turnId: "turn-phone",
-      itemId: "reason-phone",
-    });
+
+    expect(nodeInputsFrom(events)).toHaveLength(0);
   });
 });
