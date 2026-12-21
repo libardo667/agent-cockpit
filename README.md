@@ -31,6 +31,15 @@ inspect replies on simulated transports. They need no account. Native permission
 checks remain with the connected provider. The tests do not establish that a live
 provider will deliver every notification in order.
 
+## How it was built
+
+I’m Levi Banks. I set the design and the rule that an approval must stay
+with the request a person saw. Coding agents wrote most of the code. I used
+Codex to integrate concurrent sessions and test request ownership.
+Second opinions came from private agent sessions. The public
+[ownership tests](tests/request-ownership.test.ts) exercise what happens
+when requests overlap or a session changes while a decision is pending.
+
 ## Sessions
 
 A session is one agent working in one directory. The cockpit runs as many as
