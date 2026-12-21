@@ -19,15 +19,15 @@
   },
   "dependencies": {
     "ink": "^7.1.1",
-    "react": "^19.2.8",
+    "react": "^19.3.1",
     "ws": "^8.23.4"
   },
   "devDependencies": {
     "@types/node": "^24.13.3",
-    "@types/react": "^19.2.8",
-    "@types/ws": "^8.18.1",
-    "tsx": "^4.23.4",
-    "typescript": "^7.0.2",
+    "@types/react": "^19.3.4",
+    "@types/ws": "^8.18.2",
+    "tsx": "^4.23.16",
+    "typescript": "^7.1.2",
     "vitest": "^4.1.12"
   },
   "description": "Terminal cockpit for running Codex and Claude Code sessions side by side"
