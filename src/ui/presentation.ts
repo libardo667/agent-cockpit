@@ -2,7 +2,14 @@ export const workspaceName = (cwd: string): string =>
   cwd.replaceAll("\\", "/").split("/").filter(Boolean).at(-1) ?? cwd;
 
 export const terminalTitle = (cwd: string, status: string): string => {
-  const state = status === "inProgress" ? "● running" : status === "connecting" ? "◌ connecting" : "○ idle";
+  const state =
+    status === "running" || status === "inProgress"
+      ? "● running"
+      : status === "connecting"
+        ? "◌ connecting"
+        : status === "failed"
+          ? "✗ failed"
+          : "○ idle";
   return `${sanitizeTitle(workspaceName(cwd))} ${state} — Agent Cockpit`;
 };
 

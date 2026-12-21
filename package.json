@@ -1,6 +1,6 @@
 {
   "name": "agent-cockpit",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "bin": {
@@ -11,7 +11,8 @@
     "check": "tsc -p tsconfig.json --noEmit",
     "dev": "tsx src/cli.tsx",
     "start": "node dist/cli.js",
-    "test": "vitest run"
+    "test": "vitest run",
+    "check:tests": "tsc -p tsconfig.test.json"
   },
   "engines": {
     "node": ">=22"
@@ -29,5 +30,6 @@
     "tsx": "^4.23.4",
     "typescript": "^7.0.2",
     "vitest": "^4.1.10"
-  }
+  },
+  "description": "Terminal cockpit for running Codex and Claude Code sessions side by side"
 }
